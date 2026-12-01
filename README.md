@@ -3,7 +3,11 @@
 Visual Studio style tool windows ("palettes") and document tabs for
 [egui](https://github.com/emilk/egui).
 
-![Dragging a palette over the document area shows the drop compass](docs/screenshot.png)
+[![crates.io](https://img.shields.io/crates/v/egui_palettes.svg)](https://crates.io/crates/egui_palettes)
+[![docs.rs](https://docs.rs/egui_palettes/badge.svg)](https://docs.rs/egui_palettes)
+[![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+![Splitting documents, docking a palette, floating a palette and opening an auto-hidden one](https://github.com/ManfredMuM/egui_palettes/raw/main/docs/demo.gif)
 
 - **Docking around the documents.** Palettes dock left, right, above or below a central
   document area, or into each other as tabs. The document area stays in the middle.
@@ -122,9 +126,19 @@ Early, version 0.1. Planned:
 ```sh
 cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --test screenshot -- --ignored   # needs a GPU, rewrites docs/screenshot.png
+cargo deny check licenses bans sources       # as in CI, needs cargo-deny
+# Need a GPU: rewrite docs/screenshot.png and the README animation docs/demo.gif
+cargo test --test screenshot -- --ignored
+cargo test --release --test video -- --ignored
 ```
 
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+egui_palettes bundles no third-party code. Its dependencies (egui and, with the `serde`
+feature, serde) are under permissive licenses (MIT, Apache-2.0, Zlib, BSD-2-Clause,
+Unicode-3.0; `self_cell` is `Apache-2.0 OR GPL-2.0-only` and is used under Apache-2.0).
+CI checks this with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`deny.toml`).
+Applications that enable egui's `default_fonts` also ship fonts under OFL-1.1 and the Ubuntu
+Font Licence; that is the application's choice, not a dependency of this crate.

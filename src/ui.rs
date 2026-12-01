@@ -1003,7 +1003,8 @@ fn apply<P: Clone + PartialEq, D: Clone + PartialEq>(ws: &mut Workspace<P, D>, a
                 ws.close_document(&d);
             }
             Action::Drop { what, hit, pos, size } => {
-                let size = [size.x.clamp(160.0, 600.0), size.y.clamp(120.0, 500.0)];
+                // A new floating window starts at a handy size, not at the size of a wide group.
+                let size = [size.x.clamp(160.0, 420.0), size.y.clamp(120.0, 320.0)];
                 let pos = [pos.x - 30.0, pos.y - 12.0];
                 match (what, hit) {
                     (Dragged::Tab(p), Some(Hit::Palette(target))) => {
