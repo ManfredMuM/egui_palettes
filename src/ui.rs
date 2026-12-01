@@ -1,10 +1,12 @@
-//! Drawing and interaction: tab groups, separators, floating windows, side bars, fly-outs and
-//! the drop compass.
+//! Drawing and interaction: tab groups, documents, separators, floating windows, side bars,
+//! fly-outs and the drop compass.
 //!
 //! Drawing only reads the [`Workspace`]; everything the user does is collected as [`Action`]s
-//! and applied at the end of the frame, so paths stay valid while the tree is drawn.
+//! and applied at the end of the frame, so paths stay valid while the trees are drawn.
 
+use std::fmt::Debug;
 use std::hash::Hash;
+use std::marker::PhantomData;
 
 use egui::epaint::TextShape;
 use egui::{
@@ -12,20 +14,20 @@ use egui::{
     Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
-use crate::geometry::{self, LeafKind};
-use crate::model::{DropTarget, EDGE_SHARE, GroupRef, Location, Path, Side, TabGroup, Workspace};
+use crate::geometry::{self, LeafKind, Separator};
+use crate::model::{DocTarget, DropTarget, EDGE_SHARE, GroupRef, Location, Path, Side, TabGroup, Workspace};
 use crate::style::Style;
 
-/// What the host application provides: titles and contents of its palettes.
-pub trait Behavior<P> {
+/// What the host application provides: titles and contents of its palettes and documents.
+///
+/// `D` is the document type of the [`Workspace`]; applications without documents keep the
+/// default `()` and draw the document area in [`Self::empty_area_ui`].
+pub trait Behavior<P, D = ()> {
     /// Title of the palette's tab.
     fn title(&mut self, palette: &P) -> String;
 
     /// Contents of the palette.
     fn ui(&mut self, ui: &mut Ui, palette: &P);
-
-    /// Contents of the document area ([`crate::Node::Document`]), e.g. a 3D view.
-    fn document_ui(&mut self, _ui: &mut Ui) {}
 
     /// Whether the palette has a close button.
     fn closable(&mut self, _palette: &P) -> bool {
@@ -37,10 +39,39 @@ pub trait Behavior<P> {
         true
     }
 
-    /// Whether the contents are put into a scroll area.
+    /// Whether the palette's contents are put into a scroll area.
     fn scroll(&mut self, _palette: &P) -> bool {
         true
     }
+
+    /// Title of the document's tab.
+    fn document_title(&mut self, _document: &D) -> String {
+        String::new()
+    }
+
+    /// Contents of the document; the whole area below its tab bar.
+    fn document_ui(&mut self, _ui: &mut Ui, _document: &D) {}
+
+    /// Whether the document has a close button.
+    fn document_closable(&mut self, _document: &D) -> bool {
+        true
+    }
+
+    /// Called when the user closes the document; return `false` to keep it open (e.g. to ask
+    /// about unsaved changes first and close it later with
+    /// [`Workspace::close_document`]).
+    fn on_close_document(&mut self, _document: &D) -> bool {
+        true
+    }
+
+    /// Whether the document's contents are put into a scroll area.
+    fn document_scroll(&mut self, _document: &D) -> bool {
+        false
+    }
+
+    /// The document area while no document is open; for applications without documents the
+    /// place for their main view.
+    fn empty_area_ui(&mut self, _ui: &mut Ui) {}
 }
 
 /// Shows a [`Workspace`] in the remaining space of a [`Ui`].
@@ -56,23 +87,24 @@ pub trait Behavior<P> {
 /// WorkspaceView::new(workspace).show(ui, &mut Tools);
 /// # }
 /// ```
-pub struct WorkspaceView<'w, P> {
-    workspace: &'w mut Workspace<P>,
+pub struct WorkspaceView<'w, P, D = ()> {
+    workspace: &'w mut Workspace<P, D>,
     id: Id,
     style: Option<Style>,
 }
 
-impl<'w, P> WorkspaceView<'w, P>
+impl<'w, P, D> WorkspaceView<'w, P, D>
 where
-    P: Clone + Eq + Hash + std::fmt::Debug + Send + Sync + 'static,
+    P: Clone + Eq + Hash + Debug + Send + Sync + 'static,
+    D: Clone + Eq + Hash + Debug + Send + Sync + 'static,
 {
     /// A view of `workspace` with the default id and a style derived from egui's visuals.
-    pub fn new(workspace: &'w mut Workspace<P>) -> Self {
+    pub fn new(workspace: &'w mut Workspace<P, D>) -> Self {
         Self { workspace, id: Id::unique("egui_palettes"), style: None }
     }
 
     /// Distinguishes several workspaces in one application.
-    pub fn id_salt(mut self, salt: impl Hash + std::fmt::Debug) -> Self {
+    pub fn id_salt(mut self, salt: impl Hash + Debug) -> Self {
         self.id = Id::unique(("egui_palettes", salt));
         self
     }
@@ -84,12 +116,12 @@ where
     }
 
     /// Draws the workspace into all remaining space of `ui` and applies what the user did.
-    pub fn show(self, ui: &mut Ui, behavior: &mut impl Behavior<P>) {
+    pub fn show(self, ui: &mut Ui, behavior: &mut impl Behavior<P, D>) {
         let style = self.style.unwrap_or_else(|| Style::from_egui(ui.style()));
         let rect = ui.available_rect_before_wrap();
         ui.allocate_rect(rect, Sense::hover());
         let ctx = ui.ctx().clone();
-        let transient = ctx.data_mut(|d| d.get_temp::<Transient<P>>(self.id)).unwrap_or_default();
+        let transient = ctx.data_mut(|d| d.get_temp::<Transient<P, D>>(self.id)).unwrap_or_default();
         let pressed_at = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
 
         let mut run = Run {
@@ -114,15 +146,81 @@ where
     }
 }
 
-#[derive(Clone, Debug)]
-enum Dragged<P> {
-    Tab(P),
-    Group(GroupRef),
+/// Titles and contents of the items of a tab group: palettes or documents.
+trait Items<T> {
+    /// Distinguishes the ids of palettes and documents.
+    fn kind(&self) -> &'static str;
+    /// Whether the contents get a margin.
+    fn padded(&self) -> bool;
+    fn title(&mut self, item: &T) -> String;
+    fn closable(&mut self, item: &T) -> bool;
+    fn on_close(&mut self, item: &T) -> bool;
+    fn scroll(&mut self, item: &T) -> bool;
+    fn ui(&mut self, ui: &mut Ui, item: &T);
+}
+
+struct Palettes<'b, B, D>(&'b mut B, PhantomData<D>);
+
+impl<P, D, B: Behavior<P, D>> Items<P> for Palettes<'_, B, D> {
+    fn kind(&self) -> &'static str {
+        "palette"
+    }
+    fn padded(&self) -> bool {
+        true
+    }
+    fn title(&mut self, item: &P) -> String {
+        self.0.title(item)
+    }
+    fn closable(&mut self, item: &P) -> bool {
+        self.0.closable(item)
+    }
+    fn on_close(&mut self, item: &P) -> bool {
+        self.0.on_close(item)
+    }
+    fn scroll(&mut self, item: &P) -> bool {
+        self.0.scroll(item)
+    }
+    fn ui(&mut self, ui: &mut Ui, item: &P) {
+        self.0.ui(ui, item);
+    }
+}
+
+struct Documents<'b, B, P>(&'b mut B, PhantomData<P>);
+
+impl<P, D, B: Behavior<P, D>> Items<D> for Documents<'_, B, P> {
+    fn kind(&self) -> &'static str {
+        "document"
+    }
+    fn padded(&self) -> bool {
+        false
+    }
+    fn title(&mut self, item: &D) -> String {
+        self.0.document_title(item)
+    }
+    fn closable(&mut self, item: &D) -> bool {
+        self.0.document_closable(item)
+    }
+    fn on_close(&mut self, item: &D) -> bool {
+        self.0.on_close_document(item)
+    }
+    fn scroll(&mut self, item: &D) -> bool {
+        self.0.document_scroll(item)
+    }
+    fn ui(&mut self, ui: &mut Ui, item: &D) {
+        self.0.document_ui(ui, item);
+    }
 }
 
 #[derive(Clone, Debug)]
-struct DragState<P> {
-    what: Dragged<P>,
+enum Dragged<P, D> {
+    Tab(P),
+    Group(GroupRef),
+    Document(D),
+}
+
+#[derive(Clone, Debug)]
+struct DragState<P, D> {
+    what: Dragged<P, D>,
     /// Size of the group it was dragged from; a new floating window gets it.
     size: Vec2,
     label: String,
@@ -131,62 +229,97 @@ struct DragState<P> {
 
 /// State between frames that is not part of the layout.
 #[derive(Clone, Debug)]
-struct Transient<P> {
-    drag: Option<DragState<P>>,
+struct Transient<P, D> {
+    drag: Option<DragState<P, D>>,
     flyout: Option<P>,
+    /// The palette whose group has the focus.
     focused: Option<P>,
+    /// The document area has the focus.
+    documents_focused: bool,
 }
 
-impl<P> Default for Transient<P> {
+impl<P, D> Default for Transient<P, D> {
     fn default() -> Self {
-        Self { drag: None, flyout: None, focused: None }
+        Self { drag: None, flyout: None, focused: None, documents_focused: false }
     }
 }
 
+#[derive(Clone, Debug)]
+enum Hit {
+    Palette(DropTarget),
+    Document(DocTarget),
+}
+
 #[derive(Debug)]
-enum Action<P> {
+enum Action<P, D> {
     Activate(GroupRef, usize),
     Remove(P),
     AutoHide { group: GroupRef, side: Side, size: f32 },
     Restore { palette: P, share: f32 },
-    Resize { split: Path, index: usize, delta: f32, min: f32 },
+    Resize { documents: bool, split: Path, index: usize, delta: f32, min: f32 },
     MoveWindow(usize, Vec2),
     ResizeWindow(usize, Vec2),
     HiddenSize { side: Side, group: usize, size: f32 },
-    Drop { what: Dragged<P>, target: Option<DropTarget>, pos: Pos2, size: Vec2 },
+    ActivateDocument(D),
+    CloseDocument(D),
+    Drop { what: Dragged<P, D>, hit: Option<Hit>, pos: Pos2, size: Vec2 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZoneKind {
+    /// A palette group, docked or floating.
+    Palettes,
+    /// The whole document area, as a target for palettes.
+    DocumentArea,
+    /// A document group, as a target for documents.
+    Documents,
 }
 
 /// A place something can be dropped on.
 struct Zone {
+    kind: ZoneKind,
     group: Option<GroupRef>,
-    /// Path in the tree, for docked groups and the document.
+    /// Path in the palette tree, or in the document tree for [`ZoneKind::Documents`].
     path: Option<Path>,
     rect: Rect,
     bar: Option<Rect>,
     tabs: Vec<Rect>,
 }
 
+/// What happened in a tab group during this frame.
+struct GroupOut<T> {
+    bar: Rect,
+    tabs: Vec<Rect>,
+    background: Response,
+    pressed: bool,
+    activate: Option<usize>,
+    close: Option<T>,
+    drag_tab: Option<(T, String)>,
+    pin: bool,
+}
+
 /// Distance the pointer has to travel before a drag counts.
 const DRAG_THRESHOLD: f32 = 6.0;
 
-struct Run<'a, P> {
-    ws: &'a Workspace<P>,
+struct Run<'a, P, D> {
+    ws: &'a Workspace<P, D>,
     id: Id,
     style: &'a Style,
-    tr: Transient<P>,
-    actions: Vec<Action<P>>,
+    tr: Transient<P, D>,
+    actions: Vec<Action<P, D>>,
     zones: Vec<Zone>,
     hidden_items: Vec<Rect>,
     dock_rect: Rect,
     pressed_at: Option<Pos2>,
 }
 
-impl<P> Run<'_, P>
+impl<P, D> Run<'_, P, D>
 where
-    P: Clone + Eq + Hash + std::fmt::Debug + Send + Sync + 'static,
+    P: Clone + Eq + Hash + Debug + Send + Sync + 'static,
+    D: Clone + Eq + Hash + Debug + Send + Sync + 'static,
 {
     /// Draws the auto-hide side bars and returns the space left for docking.
-    fn side_bars(&mut self, ui: &mut Ui, rect: Rect, behavior: &mut impl Behavior<P>) -> Rect {
+    fn side_bars(&mut self, ui: &mut Ui, rect: Rect, behavior: &mut impl Behavior<P, D>) -> Rect {
         let ws = self.ws;
         let s = self.style;
         let t = s.side_bar;
@@ -261,41 +394,93 @@ where
         inner
     }
 
-    /// Draws the docking tree: the document, tab groups and separators.
-    fn tree(&mut self, ui: &mut Ui, behavior: &mut impl Behavior<P>) {
+    /// Draws the palette tree: the document area, palette groups and separators.
+    fn tree(&mut self, ui: &mut Ui, behavior: &mut impl Behavior<P, D>) {
         let ws = self.ws;
         let (mut leaves, mut separators) = (Vec::new(), Vec::new());
         geometry::layout(&ws.root, self.dock_rect, self.style.gap, &mut Vec::new(), &mut leaves, &mut separators);
         for leaf in leaves {
             match leaf.kind {
                 LeafKind::Document => {
-                    let clip = leaf.rect.intersect(ui.clip_rect());
-                    let mut child =
-                        ui.new_child(UiBuilder::new().max_rect(leaf.rect).id_salt("egui_palettes_document"));
-                    child.set_clip_rect(clip);
-                    behavior.document_ui(&mut child);
                     self.zones.push(Zone {
+                        kind: ZoneKind::DocumentArea,
                         group: None,
                         path: Some(leaf.path),
                         rect: leaf.rect,
                         bar: None,
                         tabs: Vec::new(),
                     });
+                    self.document_area(ui, leaf.rect, behavior);
                 }
                 LeafKind::Tabs => {
                     let group_ref = GroupRef::Docked(leaf.path.clone());
                     let Some(group) = ws.group(&group_ref) else {
                         continue;
                     };
-                    let (mut zone, _) = self.group_ui(ui, leaf.rect, group_ref, group, true, behavior);
+                    let (mut zone, _) = self.palette_group(ui, leaf.rect, group_ref, group, true, behavior);
                     zone.path = Some(leaf.path);
                     self.zones.push(zone);
                 }
             }
         }
+        self.separators(ui, separators, false);
+    }
+
+    /// Draws the document groups, or the empty area if no document is open.
+    fn document_area(&mut self, ui: &mut Ui, rect: Rect, behavior: &mut impl Behavior<P, D>) {
+        let ws = self.ws;
+        if ws.documents().is_empty() {
+            let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("egui_palettes_empty_area"));
+            child.set_clip_rect(rect.intersect(ui.clip_rect()));
+            behavior.empty_area_ui(&mut child);
+            return;
+        }
+        let (mut leaves, mut separators) = (Vec::new(), Vec::new());
+        geometry::layout(&ws.documents, rect, self.style.gap, &mut Vec::new(), &mut leaves, &mut separators);
+        for leaf in leaves {
+            let Some(group) = ws.document_group(&leaf.path) else {
+                continue;
+            };
+            let focused = self.tr.documents_focused
+                && group.active_tab().is_some()
+                && group.active_tab() == ws.active_document.as_ref();
+            let mut items = Documents(&mut *behavior, PhantomData);
+            let out = self.group_ui(ui, leaf.rect, ("document_group", &leaf.path), group, focused, false, &mut items);
+            if out.pressed {
+                self.tr.documents_focused = true;
+                self.tr.focused = None;
+                if let Some(d) = group.active_tab()
+                    && ws.active_document.as_ref() != Some(d)
+                {
+                    self.actions.push(Action::ActivateDocument(d.clone()));
+                }
+            }
+            if let Some(d) = out.activate.and_then(|i| group.tabs.get(i)) {
+                self.actions.push(Action::ActivateDocument(d.clone()));
+            }
+            if let Some(d) = out.close {
+                self.actions.push(Action::CloseDocument(d));
+            }
+            if let Some((d, label)) = out.drag_tab {
+                self.start_drag(ui.ctx(), Dragged::Document(d.clone()), leaf.rect.size(), label);
+                self.actions.push(Action::ActivateDocument(d));
+            }
+            self.zones.push(Zone {
+                kind: ZoneKind::Documents,
+                group: None,
+                path: Some(leaf.path),
+                rect: leaf.rect,
+                bar: Some(out.bar),
+                tabs: out.tabs,
+            });
+        }
+        self.separators(ui, separators, true);
+    }
+
+    fn separators(&mut self, ui: &mut Ui, separators: Vec<Separator>, documents: bool) {
         for sep in separators {
-            let resp =
-                ui.interact(sep.rect.expand(2.0), self.id.with(("separator", &sep.split, sep.index)), Sense::drag());
+            let id = self.id.with(("separator", documents, &sep.split, sep.index));
+            let resp = ui.interact(sep.rect.expand(2.0), id, Sense::drag());
             if resp.hovered() || resp.dragged() {
                 ui.ctx().set_cursor_icon(match sep.axis {
                     crate::Axis::Horizontal => CursorIcon::ResizeHorizontal,
@@ -310,6 +495,7 @@ where
                 };
                 if delta != 0.0 {
                     self.actions.push(Action::Resize {
+                        documents,
                         split: sep.split,
                         index: sep.index,
                         delta: delta / sep.length,
@@ -320,41 +506,95 @@ where
         }
     }
 
-    /// Draws a tab group with its tab bar and the visible palette. Returns its drop zone and
-    /// the response of the tab bar background (dragging it moves the whole group).
-    fn group_ui(
+    /// Draws a palette group and turns what happened into actions. Returns its drop zone and
+    /// the response of the tab bar background.
+    fn palette_group(
         &mut self,
         ui: &mut Ui,
         rect: Rect,
         group_ref: GroupRef,
         group: &TabGroup<P>,
         docked: bool,
-        behavior: &mut impl Behavior<P>,
+        behavior: &mut impl Behavior<P, D>,
     ) -> (Zone, Response) {
+        let focused = !self.tr.documents_focused && self.tr.focused.as_ref().is_some_and(|f| group.tabs.contains(f));
+        let mut items = Palettes(&mut *behavior, PhantomData);
+        let out = self.group_ui(ui, rect, ("palette_group", &group_ref), group, focused, docked, &mut items);
+        if out.pressed {
+            self.tr.focused = group.active_tab().cloned();
+            self.tr.documents_focused = false;
+        }
+        if let Some(i) = out.activate {
+            self.actions.push(Action::Activate(group_ref.clone(), i));
+            self.tr.focused = group.tabs.get(i).cloned();
+        }
+        if let Some(p) = out.close {
+            self.actions.push(Action::Remove(p));
+        }
+        if let Some((p, label)) = out.drag_tab {
+            if let Some(i) = group.position(&p) {
+                self.actions.push(Action::Activate(group_ref.clone(), i));
+            }
+            self.start_drag(ui.ctx(), Dragged::Tab(p), rect.size(), label);
+        }
+        if out.background.drag_started() {
+            let label = group.tabs.iter().map(|p| behavior.title(p)).collect::<Vec<_>>().join(", ");
+            self.start_drag(ui.ctx(), Dragged::Group(group_ref.clone()), rect.size(), label);
+        }
+        if out.pin {
+            let side = geometry::nearest_side(self.dock_rect, rect);
+            let size = match side.axis() {
+                crate::Axis::Horizontal => rect.width(),
+                crate::Axis::Vertical => rect.height(),
+            };
+            self.actions.push(Action::AutoHide { group: group_ref.clone(), side, size });
+        }
+        let zone = Zone {
+            kind: ZoneKind::Palettes,
+            group: Some(group_ref),
+            path: None,
+            rect,
+            bar: Some(out.bar),
+            tabs: out.tabs,
+        };
+        (zone, out.background)
+    }
+
+    /// Draws a tab group with its tab bar and the visible item.
+    #[allow(clippy::too_many_arguments)]
+    fn group_ui<T: Clone + Eq + Hash + Debug>(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        key: impl Hash + Debug,
+        group: &TabGroup<T>,
+        focused: bool,
+        pin: bool,
+        items: &mut impl Items<T>,
+    ) -> GroupOut<T> {
         let s = self.style;
         let bar = Rect::from_min_size(rect.min, vec2(rect.width(), s.tab_height.min(rect.height())));
         let body = Rect::from_min_max(pos2(rect.left(), bar.bottom()), rect.max);
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-
-        if let Some(at) = self.pressed_at
-            && rect.contains(at)
-            && let Some(active) = group.active_tab()
-        {
-            self.tr.focused = Some(active.clone());
-        }
-        let focused = self.tr.focused.as_ref().is_some_and(|f| group.tabs.contains(f));
+        let key = self.id.with(key);
+        let mut out = GroupOut {
+            bar,
+            tabs: Vec::with_capacity(group.tabs.len()),
+            background: ui.interact(bar, key.with("bar"), Sense::click_and_drag()),
+            pressed: self.pressed_at.is_some() && ui.rect_contains_pointer(rect),
+            activate: None,
+            close: None,
+            drag_tab: None,
+            pin: false,
+        };
 
         painter.rect_filled(rect, 0, s.body_fill);
         painter.rect_filled(bar, 0, s.bar_fill);
-        let background = ui.interact(bar, self.id.with(("bar", &group_ref)), Sense::click_and_drag());
-
-        let pin_width = if docked { s.tab_height } else { 0.0 };
         let mut x = bar.left();
-        let mut tabs = Vec::with_capacity(group.tabs.len());
-        for (i, p) in group.tabs.iter().enumerate() {
+        for (i, item) in group.tabs.iter().enumerate() {
             let active = i == group.active;
-            let title = behavior.title(p);
-            let closable = behavior.closable(p);
+            let title = items.title(item);
+            let closable = items.closable(item);
             let color = match (active, focused) {
                 (true, true) => s.text_on_accent,
                 (true, false) => s.text_active,
@@ -364,15 +604,13 @@ where
             let close_width = if closable { s.button_size + 4.0 } else { 0.0 };
             let width = galley.size().x + 2.0 * s.tab_padding + close_width;
             let tab = Rect::from_min_size(pos2(x, bar.top()), vec2(width, bar.height()));
-            let resp = ui.interact(tab, self.id.with(("tab", p)), Sense::click_and_drag());
+            let resp = ui.interact(tab, self.id.with((items.kind(), "tab", item)), Sense::click_and_drag());
             let hovered = ui.rect_contains_pointer(tab);
             if resp.clicked() {
-                self.actions.push(Action::Activate(group_ref.clone(), i));
-                self.tr.focused = Some(p.clone());
+                out.activate = Some(i);
             }
             if resp.drag_started() {
-                self.start_drag(ui.ctx(), Dragged::Tab(p.clone()), rect.size(), title);
-                self.actions.push(Action::Activate(group_ref.clone(), i));
+                out.drag_tab = Some((item.clone(), title));
             }
             let fill = if active {
                 if focused { s.accent } else { s.tab_active_fill }
@@ -388,18 +626,18 @@ where
                     pos2(tab.right() - s.tab_padding / 2.0 - s.button_size / 2.0, tab.center().y),
                     Vec2::splat(s.button_size),
                 );
-                let close_resp = ui.interact(close, self.id.with(("close", p)), Sense::click());
+                let close_resp = ui.interact(close, self.id.with((items.kind(), "close", item)), Sense::click());
                 if active || hovered {
                     if close_resp.hovered() {
                         painter.rect_filled(close, 2, s.tab_hover_fill);
                     }
                     draw_x(&painter, close, color);
                 }
-                if (close_resp.clicked() || resp.clicked_by(PointerButton::Middle)) && behavior.on_close(p) {
-                    self.actions.push(Action::Remove(p.clone()));
+                if (close_resp.clicked() || resp.clicked_by(PointerButton::Middle)) && items.on_close(item) {
+                    out.close = Some(item.clone());
                 }
             }
-            tabs.push(tab);
+            out.tabs.push(tab);
             x += width + 1.0;
         }
         painter.hline(
@@ -408,64 +646,55 @@ where
             Stroke::new(2.0, if focused { s.accent } else { s.tab_active_fill }),
         );
 
-        if docked && bar.width() > pin_width {
-            let pin = Rect::from_center_size(
+        let pin_width = s.tab_height;
+        if pin && bar.width() > pin_width {
+            let rect = Rect::from_center_size(
                 pos2(bar.right() - pin_width / 2.0, bar.center().y),
                 Vec2::splat(s.button_size + 2.0),
             );
-            let resp = ui.interact(pin, self.id.with(("pin", &group_ref)), Sense::click()).on_hover_text("Auto hide");
+            let resp = ui.interact(rect, key.with("pin"), Sense::click()).on_hover_text("Auto hide");
             if resp.hovered() {
-                painter.rect_filled(pin, 2, s.tab_hover_fill);
+                painter.rect_filled(rect, 2, s.tab_hover_fill);
             }
-            draw_pin(&painter, pin, s.text, true);
-            if resp.clicked() {
-                let side = geometry::nearest_side(self.dock_rect, rect);
-                let size = match side.axis() {
-                    crate::Axis::Horizontal => rect.width(),
-                    crate::Axis::Vertical => rect.height(),
-                };
-                self.actions.push(Action::AutoHide { group: group_ref.clone(), side, size });
-            }
-        }
-        if background.drag_started() {
-            let label = group.tabs.iter().map(|p| behavior.title(p)).collect::<Vec<_>>().join(", ");
-            self.start_drag(ui.ctx(), Dragged::Group(group_ref.clone()), rect.size(), label);
+            draw_pin(&painter, rect, s.text, true);
+            out.pin = resp.clicked();
         }
 
-        if let Some(p) = group.active_tab() {
-            self.body(ui, body, p, behavior);
+        if let Some(item) = group.active_tab() {
+            self.body(ui, body, item, items);
         }
-        (Zone { group: Some(group_ref), path: None, rect, bar: Some(bar), tabs }, background)
+        out
     }
 
-    fn start_drag(&mut self, ctx: &Context, what: Dragged<P>, size: Vec2, label: String) {
+    fn start_drag(&mut self, ctx: &Context, what: Dragged<P, D>, size: Vec2, label: String) {
         let origin = ctx.input(|i| i.pointer.press_origin().or(i.pointer.latest_pos())).unwrap_or_default();
         self.tr.drag = Some(DragState { what, size, label, origin });
         self.tr.flyout = None;
     }
 
-    /// Shows a palette's contents in `rect`.
-    fn body(&mut self, ui: &mut Ui, rect: Rect, palette: &P, behavior: &mut impl Behavior<P>) {
-        let inner = rect.shrink(self.style.body_margin);
+    /// Shows an item's contents in `rect`.
+    fn body<T: Hash + Debug>(&mut self, ui: &mut Ui, rect: Rect, item: &T, items: &mut impl Items<T>) {
+        let margin = if items.padded() { self.style.body_margin } else { 0.0 };
+        let inner = rect.shrink(margin);
         if inner.width() <= 0.0 || inner.height() <= 0.0 {
             return;
         }
         let mut child = ui.new_child(
             UiBuilder::new()
                 .max_rect(inner)
-                .id_salt(("egui_palettes_body", palette))
+                .id_salt(("egui_palettes_body", items.kind(), item))
                 .layout(egui::Layout::top_down(Align::Min)),
         );
         child.set_clip_rect(inner.intersect(ui.clip_rect()));
-        if behavior.scroll(palette) {
-            ScrollArea::both().auto_shrink(false).show(&mut child, |ui| behavior.ui(ui, palette));
+        if items.scroll(item) {
+            ScrollArea::both().auto_shrink(false).show(&mut child, |ui| items.ui(ui, item));
         } else {
-            behavior.ui(&mut child, palette);
+            items.ui(&mut child, item);
         }
     }
 
     /// Draws the floating windows, each in its own egui area.
-    fn windows(&mut self, ctx: &Context, behavior: &mut impl Behavior<P>) {
+    fn windows(&mut self, ctx: &Context, behavior: &mut impl Behavior<P, D>) {
         let ws = self.ws;
         let s = self.style;
         for (i, window) in ws.floating.iter().enumerate() {
@@ -481,7 +710,7 @@ where
                     ui.allocate_rect(rect, Sense::hover());
                     ui.painter().add(s.shadow.as_shape(rect, CornerRadius::same(3)));
                     let (zone, background) =
-                        self.group_ui(ui, rect, GroupRef::Floating(i), &window.group, false, behavior);
+                        self.palette_group(ui, rect, GroupRef::Floating(i), &window.group, false, behavior);
                     if background.dragged() {
                         self.actions.push(Action::MoveWindow(i, background.drag_delta()));
                     }
@@ -509,7 +738,7 @@ where
     }
 
     /// Draws the fly-out of an auto-hidden palette.
-    fn flyout(&mut self, ctx: &Context, behavior: &mut impl Behavior<P>) {
+    fn flyout(&mut self, ctx: &Context, behavior: &mut impl Behavior<P, D>) {
         let Some(palette) = self.tr.flyout.clone() else {
             return;
         };
@@ -598,7 +827,7 @@ where
                 }
 
                 let body = Rect::from_min_max(pos2(rect.left(), bar.bottom()), rect.max);
-                self.body(ui, body, &palette, behavior);
+                self.body(ui, body, &palette, &mut Palettes(&mut *behavior, PhantomData));
                 painter.rect_stroke(rect, 0, Stroke::new(1.0, s.border), StrokeKind::Inside);
             },
         );
@@ -616,15 +845,15 @@ where
             }
             return;
         };
-        let moved = pos.distance(drag.origin) >= DRAG_THRESHOLD;
-        if !moved {
+        if pos.distance(drag.origin) < DRAG_THRESHOLD {
             if !down {
                 self.tr.drag = None;
             }
             return;
         }
         let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, self.id.with("drag_overlay")));
-        let target = self.drop_target(pos, &painter);
+        let documents = matches!(drag.what, Dragged::Document(_));
+        let hit = self.drop_target(pos, &painter, documents);
 
         let s = self.style;
         let galley = painter.layout_no_wrap(drag.label.clone(), s.font.clone(), s.text_active);
@@ -635,21 +864,30 @@ where
         ctx.set_cursor_icon(CursorIcon::Grabbing);
 
         if !down {
-            self.actions.push(Action::Drop { what: drag.what, target, pos, size: drag.size });
+            self.actions.push(Action::Drop { what: drag.what, hit, pos, size: drag.size });
             self.tr.drag = None;
         }
     }
 
-    /// Finds the drop target under `pos` and paints the compass and the preview.
-    fn drop_target(&self, pos: Pos2, painter: &Painter) -> Option<DropTarget> {
+    /// Finds the drop target under `pos` and paints the compass and the preview. Documents
+    /// only land in document groups, palettes everywhere else.
+    fn drop_target(&self, pos: Pos2, painter: &Painter, documents: bool) -> Option<Hit> {
         let s = self.style;
-        let mut target = None;
+        let mut hit = None;
         let mut preview = None;
         let mut marker = None;
         let mut buttons: Vec<(Rect, Option<Side>, bool)> = Vec::new();
 
-        if let Some(zone) = self.zones.iter().rev().find(|z| z.rect.contains(pos)) {
-            if let (Some(bar), Some(group)) = (zone.bar, &zone.group)
+        let wanted = |kind: ZoneKind| (kind == ZoneKind::Documents) == documents;
+        if let Some(zone) = self.zones.iter().rev().find(|z| wanted(z.kind) && z.rect.contains(pos)) {
+            let into = |index| match (zone.kind, &zone.group, &zone.path) {
+                (ZoneKind::Documents, _, Some(path)) => {
+                    Some(Hit::Document(DocTarget::Into { path: path.clone(), index }))
+                }
+                (_, Some(group), _) => Some(Hit::Palette(DropTarget::Into { group: group.clone(), index })),
+                _ => None,
+            };
+            if let Some(bar) = zone.bar
                 && bar.contains(pos)
             {
                 let index = geometry::insert_index(&zone.tabs, pos.x);
@@ -657,34 +895,40 @@ where
                     Some(tab) => tab.left(),
                     None => zone.tabs.last().map_or(bar.left(), |tab| tab.right()),
                 };
-                target = Some(DropTarget::Into { group: group.clone(), index: Some(index) });
+                hit = into(Some(index));
                 preview = Some(zone.rect);
                 marker = Some((x, bar));
             }
-            for (side, rect) in
-                geometry::compass(zone.rect.center(), s.compass_button, zone.path.is_some(), zone.group.is_some())
-            {
+            let middle = zone.group.is_some() || zone.kind == ZoneKind::Documents;
+            for (side, rect) in geometry::compass(zone.rect.center(), s.compass_button, zone.path.is_some(), middle) {
                 buttons.push((rect, side, false));
-                if rect.contains(pos) {
-                    match (side, &zone.group, &zone.path) {
-                        (None, Some(group), _) => {
-                            target = Some(DropTarget::Into { group: group.clone(), index: None });
-                            preview = Some(zone.rect);
-                        }
-                        (Some(side), _, Some(path)) => {
-                            target = Some(DropTarget::Beside { path: path.clone(), side });
-                            preview = Some(geometry::side_part(zone.rect, side, 0.5));
-                        }
-                        _ => {}
+                if !rect.contains(pos) {
+                    continue;
+                }
+                match (side, &zone.path) {
+                    (None, _) => {
+                        hit = into(None);
+                        preview = Some(zone.rect);
                     }
+                    (Some(side), Some(path)) => {
+                        hit = Some(if zone.kind == ZoneKind::Documents {
+                            Hit::Document(DocTarget::Beside { path: path.clone(), side })
+                        } else {
+                            Hit::Palette(DropTarget::Beside { path: path.clone(), side })
+                        });
+                        preview = Some(geometry::side_part(zone.rect, side, 0.5));
+                    }
+                    _ => {}
                 }
             }
         }
-        for (side, rect) in geometry::edge_buttons(self.dock_rect, s.compass_button) {
-            buttons.push((rect, Some(side), true));
-            if rect.contains(pos) {
-                target = Some(DropTarget::Edge(side));
-                preview = Some(geometry::side_part(self.dock_rect, side, EDGE_SHARE));
+        if !documents {
+            for (side, rect) in geometry::edge_buttons(self.dock_rect, s.compass_button) {
+                buttons.push((rect, Some(side), true));
+                if rect.contains(pos) {
+                    hit = Some(Hit::Palette(DropTarget::Edge(side)));
+                    preview = Some(geometry::side_part(self.dock_rect, side, EDGE_SHARE));
+                }
             }
         }
 
@@ -698,7 +942,7 @@ where
         for (rect, side, edge) in buttons {
             draw_compass_button(painter, s, rect, side, edge, rect.contains(pos));
         }
-        target
+        hit
     }
 }
 
@@ -711,7 +955,7 @@ fn opposite(side: Side) -> Side {
     }
 }
 
-fn apply<P: Clone + PartialEq>(ws: &mut Workspace<P>, actions: Vec<Action<P>>) {
+fn apply<P: Clone + PartialEq, D: Clone + PartialEq>(ws: &mut Workspace<P, D>, actions: Vec<Action<P, D>>) {
     for action in actions {
         match action {
             Action::Activate(group, index) => {
@@ -728,7 +972,10 @@ fn apply<P: Clone + PartialEq>(ws: &mut Workspace<P>, actions: Vec<Action<P>>) {
             Action::Restore { palette, share } => {
                 ws.restore(&palette, share);
             }
-            Action::Resize { split, index, delta, min } => ws.resize(&split, index, delta, min),
+            Action::Resize { documents: false, split, index, delta, min } => ws.resize(&split, index, delta, min),
+            Action::Resize { documents: true, split, index, delta, min } => {
+                ws.resize_documents(&split, index, delta, min);
+            }
             Action::MoveWindow(i, delta) => {
                 if let Some(w) = ws.floating.get_mut(i) {
                     w.pos[0] += delta.x;
@@ -746,24 +993,34 @@ fn apply<P: Clone + PartialEq>(ws: &mut Workspace<P>, actions: Vec<Action<P>>) {
                     g.size = size.max(40.0);
                 }
             }
-            Action::Drop { what, target, pos, size } => {
+            Action::ActivateDocument(d) => {
+                ws.activate_document(&d);
+            }
+            Action::CloseDocument(d) => {
+                ws.close_document(&d);
+            }
+            Action::Drop { what, hit, pos, size } => {
                 let size = [size.x.clamp(160.0, 600.0), size.y.clamp(120.0, 500.0)];
                 let pos = [pos.x - 30.0, pos.y - 12.0];
-                match (what, target) {
-                    (Dragged::Tab(p), Some(target)) => {
+                match (what, hit) {
+                    (Dragged::Tab(p), Some(Hit::Palette(target))) => {
                         ws.dock(p, target);
                     }
                     (Dragged::Tab(p), None) => {
                         ws.float(p, pos, size);
                     }
-                    (Dragged::Group(group), Some(target)) => {
+                    (Dragged::Group(group), Some(Hit::Palette(target))) => {
                         ws.move_group(&group, target);
                     }
                     (Dragged::Group(group @ GroupRef::Docked(_)), None) => {
                         ws.float_group(&group, pos, size);
                     }
-                    // A floating window dropped nowhere just stays where it was moved to.
-                    (Dragged::Group(GroupRef::Floating(_)), None) => {}
+                    (Dragged::Document(d), Some(Hit::Document(target))) => {
+                        ws.move_document(d, target);
+                    }
+                    // A floating window dropped nowhere stays where it was moved to; a document
+                    // dropped outside the document area stays where it was.
+                    _ => {}
                 }
             }
         }

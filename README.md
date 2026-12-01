@@ -1,22 +1,27 @@
 # egui_palettes
 
-Visual Studio style tool windows ("palettes") for [egui](https://github.com/emilk/egui).
+Visual Studio style tool windows ("palettes") and document tabs for
+[egui](https://github.com/emilk/egui).
 
-![Dragging a palette over the document shows the drop compass](docs/screenshot.png)
+![Dragging a palette over the document area shows the drop compass](docs/screenshot.png)
 
-- **Docking around a document.** Palettes dock left, right, above or below a central
-  document area (an editor, a 3D view, a canvas), or into each other as tabs. The document
-  never moves.
+- **Docking around the documents.** Palettes dock left, right, above or below a central
+  document area, or into each other as tabs. The document area stays in the middle.
+- **Document tabs.** Documents (editors, 3D views, models, …) open as tabs in the document
+  area. Drag a document tab onto the compass of a document group to split the area and see
+  documents side by side. Documents never leave the document area, and palettes never enter it.
 - **Drop compass.** Dragging a tab or a tab bar shows a compass on the group under the
-  pointer plus four buttons for the edges of the whole workspace. A preview shows where the
-  palette will land. Dropping onto a tab bar inserts it at that position.
+  pointer, plus four buttons for the edges of the whole workspace. A preview shows where it
+  will land. Dropping onto a tab bar inserts the tab at that position.
 - **Floating windows.** Drop a palette anywhere else and it floats. Drag its tab bar to move
   it, or drop it onto a compass to dock it again. Resize it at the corner.
 - **Auto-hide.** The pin collapses a group into a side bar. Hovering a label opens the
   palette as a fly-out, and its pin docks the group back.
-- **Plain data.** The layout is a `Workspace<P>` value that you build in code, change from
-  your application (`dock`, `float`, `auto_hide`, `remove`, …) and, with the `serde`
-  feature, save and restore. `P` is your own palette identifier, typically an `enum`.
+- **Plain data.** The layout is a `Workspace<P, D>` value that you build in code and change
+  from your application (`dock`, `float`, `auto_hide`, `remove`, `open_document`,
+  `close_document`, `move_document`, …). With the `serde` feature you can save and restore
+  it. `P` identifies your palettes and `D` your documents, typically an `enum`, a path or an
+  id.
 
 ## Usage
 
@@ -26,33 +31,42 @@ use egui_palettes::{Behavior, Node, Workspace, WorkspaceView};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Palette { Tree, Properties }
 
+type Doc = String; // e.g. the file path
+
 struct App;
 
-impl Behavior<Palette> for App {
+impl Behavior<Palette, Doc> for App {
     fn title(&mut self, p: &Palette) -> String {
         format!("{p:?}")
     }
     fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.label(format!("{p:?} contents"));
     }
-    fn document_ui(&mut self, ui: &mut egui::Ui) {
+    fn document_title(&mut self, doc: &Doc) -> String {
+        doc.clone()
+    }
+    fn document_ui(&mut self, ui: &mut egui::Ui, doc: &Doc) {
         // Your editor, 3D view, …
     }
 }
 
-let mut workspace = Workspace::new(Node::row(vec![
+let mut workspace: Workspace<Palette, Doc> = Workspace::new(Node::row(vec![
     (0.2, Node::tabs(vec![Palette::Tree])),
     (0.6, Node::Document),
     (0.2, Node::tabs(vec![Palette::Properties])),
 ]));
+workspace.open_document("house.ifc".to_owned());
 
 // Every frame, inside a panel:
 WorkspaceView::new(&mut workspace).show(ui, &mut App);
 ```
 
-`Behavior` also decides whether a palette can be closed (`closable`, `on_close`) and whether
-its contents scroll (`scroll`). `Style::from_egui` takes sizes and colours from the current
-egui theme; adjust its fields to match your application.
+`Behavior` also decides whether palettes and documents can be closed (`closable`,
+`on_close`, `document_closable`, `on_close_document`) and whether their contents scroll.
+`empty_area_ui` draws the document area while no document is open. Applications without
+documents keep `D = ()` and draw their main view there. `workspace.active_document` is the
+document the user last worked in. `Style::from_egui` takes sizes and colours from the
+current egui theme; adjust its fields to match your application.
 
 Try it out:
 
@@ -64,14 +78,14 @@ cargo run --example demo
 
 [egui_dock](https://github.com/Adanos020/egui_dock) and
 [egui_tiles](https://github.com/rerun-io/egui_tiles) are mature and more general. egui_palettes
-covers only the IDE tool-window case: a fixed document area, auto-hide side bars, a drop
-compass and a small, serializable model. Pick it if that is the interaction you want.
+covers only the IDE case: tool windows around a document area with its own tabs and splits,
+auto-hide side bars, a drop compass and a small, serializable model. Pick it if that is the interaction you want.
 
 ## Status and roadmap
 
 Early, version 0.1. Planned:
 
-- floating windows as native OS windows (egui multi-viewport)
+- floating windows as native OS windows (egui multi-viewport), also for documents
 - overflow menu for tab bars that are too narrow
 - keyboard navigation between palettes (Ctrl+Tab)
 - maximizing a group

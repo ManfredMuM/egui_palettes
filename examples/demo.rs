@@ -1,9 +1,15 @@
-//! An IDE-like window: palettes around a document area. Drag tabs or tab bars to see the drop
-//! compass, use the pin to auto-hide a group, and the Window menu to bring closed palettes back.
+//! An IDE-like window: palettes around tabbed documents.
+//!
+//! - File → New opens a document; drag document tabs onto the compass of a document group to
+//!   split the document area.
+//! - Drag palette tabs or tab bars to see the drop compass, use the pin to auto-hide a group,
+//!   and the Window menu to bring closed palettes back.
 //!
 //! `cargo run --example demo`
 
-use egui_palettes::{Behavior, DropTarget, Node, Side, Workspace, WorkspaceView};
+use std::collections::BTreeMap;
+
+use egui_palettes::{Behavior, DocTarget, DropTarget, Node, Side, Workspace, WorkspaceView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Palette {
@@ -31,7 +37,10 @@ impl Palette {
     }
 }
 
-fn default_layout() -> Workspace<Palette> {
+/// Documents are identified by a number; their text lives in [`Contents::texts`].
+type Doc = u32;
+
+fn default_layout() -> Workspace<Palette, Doc> {
     let mut ws = Workspace::new(Node::row(vec![
         (0.2, Node::tabs(vec![Palette::Explorer, Palette::Layers])),
         (
@@ -46,13 +55,24 @@ fn default_layout() -> Workspace<Palette> {
 }
 
 struct Contents {
+    texts: BTreeMap<Doc, String>,
+    next_doc: Doc,
     search: String,
     opacity: f32,
     visible: [bool; 8],
     log: Vec<String>,
 }
 
-impl Behavior<Palette> for Contents {
+impl Contents {
+    fn new_document(&mut self) -> Doc {
+        let doc = self.next_doc;
+        self.next_doc += 1;
+        self.texts.insert(doc, format!("// Document {doc}\n"));
+        doc
+    }
+}
+
+impl Behavior<Palette, Doc> for Contents {
     fn title(&mut self, palette: &Palette) -> String {
         palette.title().to_owned()
     }
@@ -98,34 +118,79 @@ impl Behavior<Palette> for Contents {
         }
     }
 
-    fn document_ui(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
-        let painter = ui.painter();
-        painter.rect_filled(rect, 0, egui::Color32::from_rgb(38, 44, 52));
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "Document",
-            egui::FontId::proportional(28.0),
-            egui::Color32::from_gray(150),
-        );
-    }
-
     fn on_close(&mut self, palette: &Palette) -> bool {
         self.log.push(format!("Closed {}", palette.title()));
         true
     }
+
+    fn document_title(&mut self, doc: &Doc) -> String {
+        format!("Document {doc}")
+    }
+
+    fn document_ui(&mut self, ui: &mut egui::Ui, doc: &Doc) {
+        if let Some(text) = self.texts.get_mut(doc) {
+            ui.add_sized(ui.available_size(), egui::TextEdit::multiline(text).code_editor());
+        }
+    }
+
+    fn on_close_document(&mut self, doc: &Doc) -> bool {
+        self.texts.remove(doc);
+        self.log.push(format!("Closed document {doc}"));
+        true
+    }
+
+    fn empty_area_ui(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0, ui.visuals().extreme_bg_color);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "No open documents – File → New",
+            egui::FontId::proportional(18.0),
+            ui.visuals().weak_text_color(),
+        );
+    }
 }
 
 struct Demo {
-    workspace: Workspace<Palette>,
+    workspace: Workspace<Palette, Doc>,
     contents: Contents,
+}
+
+impl Demo {
+    fn new_document(&mut self) {
+        let doc = self.contents.new_document();
+        self.workspace.open_document(doc);
+    }
 }
 
 impl eframe::App for Demo {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+            self.new_document();
+        }
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("New document (Ctrl+N)").clicked() {
+                        self.new_document();
+                    }
+                    let active = self.workspace.active_document;
+                    if ui.add_enabled(active.is_some(), egui::Button::new("Close document")).clicked()
+                        && let Some(doc) = active
+                        && self.contents.on_close_document(&doc)
+                    {
+                        self.workspace.close_document(&doc);
+                    }
+                    if ui.add_enabled(active.is_some(), egui::Button::new("Split right")).clicked()
+                        && let Some(doc) = active
+                        && let Some((path, _)) = self.workspace.find_document(&doc)
+                    {
+                        let copy = self.contents.new_document();
+                        self.contents.texts.insert(copy, self.contents.texts[&doc].clone());
+                        self.workspace.move_document(copy, DocTarget::Beside { path, side: Side::Right });
+                    }
+                });
                 ui.menu_button("Window", |ui| {
                     for palette in Palette::ALL {
                         let shown = self.workspace.contains(&palette);
@@ -135,7 +200,11 @@ impl eframe::App for Demo {
                     }
                     ui.separator();
                     if ui.button("Reset layout").clicked() {
+                        let docs: Vec<Doc> = self.workspace.documents().into_iter().copied().collect();
                         self.workspace = default_layout();
+                        for doc in docs {
+                            self.workspace.open_document(doc);
+                        }
                     }
                 });
                 egui::widgets::global_theme_preference_buttons(ui);
@@ -156,10 +225,20 @@ fn main() -> eframe::Result {
         "egui_palettes demo",
         options,
         Box::new(|_| {
-            Ok(Box::new(Demo {
+            let mut demo = Demo {
                 workspace: default_layout(),
-                contents: Contents { search: String::new(), opacity: 1.0, visible: [true; 8], log: Vec::new() },
-            }))
+                contents: Contents {
+                    texts: BTreeMap::new(),
+                    next_doc: 1,
+                    search: String::new(),
+                    opacity: 1.0,
+                    visible: [true; 8],
+                    log: Vec::new(),
+                },
+            };
+            demo.new_document();
+            demo.new_document();
+            Ok(Box::new(demo))
         }),
     )
 }

@@ -2,11 +2,11 @@
 
 use egui::{pos2, vec2};
 use egui_kittest::Harness;
-use egui_palettes::{Behavior, DropTarget, Node, Side, Workspace, WorkspaceView};
+use egui_palettes::{Behavior, DocTarget, DropTarget, Node, Side, Workspace, WorkspaceView};
 
 struct Contents;
 
-impl Behavior<&'static str> for Contents {
+impl Behavior<&'static str, u32> for Contents {
     fn title(&mut self, palette: &&'static str) -> String {
         palette.to_string()
     }
@@ -33,25 +33,41 @@ impl Behavior<&'static str> for Contents {
         }
     }
 
-    fn document_ui(&mut self, ui: &mut egui::Ui) {
-        ui.painter().rect_filled(ui.max_rect(), 0, egui::Color32::from_rgb(38, 44, 52));
+    fn document_title(&mut self, doc: &u32) -> String {
+        format!("Model {doc}.ifc")
+    }
+
+    fn document_ui(&mut self, ui: &mut egui::Ui, doc: &u32) {
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0, egui::Color32::from_rgb(38, 44, 52));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("3D view of model {doc}"),
+            egui::FontId::proportional(18.0),
+            egui::Color32::from_gray(140),
+        );
     }
 }
 
 #[test]
 #[ignore = "needs a GPU; writes docs/screenshot.png"]
 fn screenshot() {
-    let mut workspace = Workspace::new(Node::row(vec![
+    let mut workspace: Workspace<&'static str, u32> = Workspace::new(Node::row(vec![
         (0.2, Node::tabs(vec!["Explorer", "Layers"])),
         (0.58, Node::column(vec![(0.72, Node::Document), (0.28, Node::tabs(vec!["Output", "Problems"]))])),
         (0.22, Node::tabs(vec!["Properties"])),
     ]));
     workspace.dock("Search", DropTarget::Edge(Side::Left));
     workspace.auto_hide(&"Search", Side::Left, 240.0);
-    workspace.float("Bookmarks", [560.0, 380.0], [240.0, 150.0]);
+    workspace.float("Bookmarks", [600.0, 400.0], [240.0, 150.0]);
+    for doc in [1, 2, 3] {
+        workspace.open_document(doc);
+    }
+    workspace.move_document(3, DocTarget::Beside { path: vec![], side: Side::Right });
 
     let mut harness = Harness::builder().with_size(vec2(1000.0, 640.0)).build_ui_state(
-        |ui, ws: &mut Workspace<&'static str>| {
+        |ui, ws: &mut Workspace<&'static str, u32>| {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 WorkspaceView::new(ws).show(ui, &mut Contents);
             });
@@ -59,14 +75,15 @@ fn screenshot() {
         workspace,
     );
     harness.run();
-    // Drag "Layers" over the document so that the compass shows.
+    // Drag "Layers" over the left document group so that the compass shows.
     let from = pos2(140.0, 12.0);
     harness.hover_at(from);
     harness.run();
     harness.drag_at(from);
     harness.run();
+    let to = pos2(330.0, 230.0);
     for k in 1..=8 {
-        harness.hover_at(from + (pos2(468.0, 232.0) - from) * (k as f32 / 8.0));
+        harness.hover_at(from + (to - from) * (k as f32 / 8.0));
         harness.run();
     }
     let image = harness.render().expect("render");

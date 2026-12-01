@@ -132,3 +132,99 @@ fn pin_hides_the_group_and_the_flyout_docks_it_back() {
     assert!(ws.auto_hide.left.is_empty(), "{ws:?}");
     assert_eq!(ws.find(&"alpha"), Some(Location::Docked { path: vec![0], index: 0 }));
 }
+
+struct DocContents;
+
+impl Behavior<&'static str, u32> for DocContents {
+    fn title(&mut self, palette: &&'static str) -> String {
+        palette.to_string()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, palette: &&'static str) {
+        ui.label(*palette);
+    }
+
+    fn document_title(&mut self, doc: &u32) -> String {
+        format!("doc {doc}")
+    }
+}
+
+struct DocState {
+    workspace: Workspace<&'static str, u32>,
+    rect: Rect,
+}
+
+/// Palettes left and right, documents 1 and 2 in the middle (400 points wide).
+fn doc_harness() -> Harness<'static, DocState> {
+    let mut workspace = Workspace::new(Node::row(vec![
+        (0.25, Node::tabs(vec!["left"])),
+        (0.5, Node::Document),
+        (0.25, Node::tabs(vec!["right"])),
+    ]));
+    workspace.open_document(1);
+    workspace.open_document(2);
+    let mut harness = Harness::builder().with_size(vec2(808.0, 600.0)).build_ui_state(
+        |ui, state: &mut DocState| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                state.rect = ui.available_rect_before_wrap();
+                WorkspaceView::new(&mut state.workspace).show(ui, &mut DocContents);
+            });
+        },
+        DocState { workspace, rect: Rect::NOTHING },
+    );
+    harness.run();
+    harness
+}
+
+fn drag_doc(harness: &mut Harness<'_, DocState>, from: Pos2, to: Pos2) {
+    harness.hover_at(from);
+    harness.run();
+    harness.drag_at(from);
+    harness.run();
+    for k in 1..=8 {
+        harness.hover_at(from + (to - from) * (k as f32 / 8.0));
+        harness.run();
+    }
+    harness.drop_at(to);
+    harness.run();
+}
+
+#[test]
+fn document_tab_onto_compass_side_splits_the_document_area() {
+    let mut harness = doc_harness();
+    let rect = harness.state().rect;
+    let area = Rect::from_min_max(pos2(rect.left() + 204.0, rect.top()), pos2(rect.left() + 604.0, rect.bottom()));
+    // The second tab ("doc 2") starts at about 80 points.
+    let from = pos2(area.left() + 110.0, area.top() + 12.0);
+    let right_button = area.center() + vec2(34.0, 0.0);
+    drag_doc(&mut harness, from, right_button);
+
+    let ws = &harness.state().workspace;
+    let Node::Split(split) = &ws.documents else { panic!("documents not split: {:?}", ws.documents) };
+    assert_eq!(split.children, vec![Node::tabs(vec![1]), Node::tabs(vec![2])]);
+    assert_eq!(ws.active_document, Some(2));
+}
+
+#[test]
+fn document_dropped_outside_the_document_area_stays() {
+    let mut harness = doc_harness();
+    let rect = harness.state().rect;
+    let from = pos2(rect.left() + 204.0 + 20.0, rect.top() + 12.0);
+    // Onto the left palette group: not a target for documents.
+    drag_doc(&mut harness, from, pos2(rect.left() + 100.0, rect.center().y));
+    let ws = &harness.state().workspace;
+    assert_eq!(ws.documents, Node::Tabs(egui_palettes::TabGroup { tabs: vec![1, 2], active: 0 }));
+    assert!(ws.floating.is_empty());
+}
+
+#[test]
+fn palette_dropped_beside_the_document_area() {
+    let mut harness = doc_harness();
+    let rect = harness.state().rect;
+    let area = Rect::from_min_max(pos2(rect.left() + 204.0, rect.top()), pos2(rect.left() + 604.0, rect.bottom()));
+    let from = pos2(rect.left() + 15.0, rect.top() + 12.0);
+    drag_doc(&mut harness, from, area.center() + vec2(0.0, 34.0));
+    let ws = &harness.state().workspace;
+    assert_eq!(ws.find(&"left"), Some(Location::Docked { path: vec![0, 1], index: 0 }));
+    assert_eq!(ws.documents(), vec![&1, &2]);
+}

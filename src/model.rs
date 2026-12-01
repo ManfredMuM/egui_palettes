@@ -277,13 +277,41 @@ pub enum Location {
 /// Share of the workspace a group gets when it is docked along a whole edge.
 pub const EDGE_SHARE: f32 = 0.25;
 
-/// The whole arrangement of palettes. `P` identifies a palette, typically a small `enum` or
-/// a string; each palette appears at most once.
+/// Where to put a document within the document area.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum DocTarget {
+    /// As a tab into the document group at `path`, before tab `index` (`None`: at the end).
+    Into {
+        /// Path of the group in [`Workspace::documents`].
+        path: Path,
+        /// Tab position.
+        index: Option<usize>,
+    },
+    /// In a new group next to the node at `path` of [`Workspace::documents`].
+    Beside {
+        /// The node.
+        path: Path,
+        /// Which side of it.
+        side: Side,
+    },
+}
+
+/// The whole arrangement of palettes and documents.
+///
+/// `P` identifies a palette and `D` a document, typically a small `enum`, a string or an id;
+/// each appears at most once. Applications without documents leave `D` at `()` and draw the
+/// document area themselves ([`crate::Behavior::empty_area_ui`]).
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Workspace<P> {
-    /// The docking tree.
+pub struct Workspace<P, D = ()> {
+    /// The docking tree of the palettes. Its [`Node::Document`] leaf is the document area.
     pub root: Node<P>,
+    /// The layout inside the document area: splits and tab groups of documents, never a
+    /// [`Node::Document`]. Without documents it is an empty tab group.
+    pub documents: Node<D>,
+    /// The document the user works on: the visible tab of the group used last.
+    pub active_document: Option<D>,
     /// Floating windows, bottom to top.
     pub floating: Vec<FloatingWindow<P>>,
     /// The auto-hide side bars.
@@ -291,16 +319,24 @@ pub struct Workspace<P> {
     next_window_id: u64,
 }
 
-impl<P: Clone + PartialEq> Default for Workspace<P> {
+impl<P: Clone + PartialEq, D: Clone + PartialEq> Default for Workspace<P, D> {
     fn default() -> Self {
         Self::new(Node::Document)
     }
 }
 
-impl<P: Clone + PartialEq> Workspace<P> {
-    /// A workspace with this docking tree, no floating windows and empty side bars.
+impl<P: Clone + PartialEq, D: Clone + PartialEq> Workspace<P, D> {
+    /// A workspace with this docking tree, no documents, no floating windows and empty side
+    /// bars.
     pub fn new(root: Node<P>) -> Self {
-        let mut ws = Self { root, floating: Vec::new(), auto_hide: AutoHide::default(), next_window_id: 1 };
+        let mut ws = Self {
+            root,
+            documents: Node::Tabs(TabGroup::default()),
+            active_document: None,
+            floating: Vec::new(),
+            auto_hide: AutoHide::default(),
+            next_window_id: 1,
+        };
         ws.normalize();
         ws
     }
@@ -475,23 +511,25 @@ impl<P: Clone + PartialEq> Workspace<P> {
     /// Moves the boundary after child `index` of the split at `path` by `delta` (a share of
     /// the split's length), keeping both neighbours at least `min_share`.
     pub fn resize(&mut self, path: &[usize], index: usize, delta: f32, min_share: f32) {
-        let Some(Node::Split(split)) = node_mut(&mut self.root, path) else {
-            return;
-        };
-        if index + 1 >= split.shares.len() {
-            return;
-        }
-        let (a, b) = (split.shares[index], split.shares[index + 1]);
-        let min = min_share.min((a + b) / 2.0);
-        let delta = delta.clamp(min - a, b - min);
-        split.shares[index] = a + delta;
-        split.shares[index + 1] = b - delta;
+        resize_split(&mut self.root, path, index, delta, min_share);
+    }
+
+    /// [`Self::resize`] for a split in the document area.
+    pub fn resize_documents(&mut self, path: &[usize], index: usize, delta: f32, min_share: f32) {
+        resize_split(&mut self.documents, path, index, delta, min_share);
     }
 
     /// Restores the invariants after direct edits of the public fields.
     pub fn normalize(&mut self) {
         if prune(&mut self.root) {
             self.root = Node::Tabs(TabGroup::default());
+        }
+        if prune(&mut self.documents) || matches!(self.documents, Node::Document) {
+            self.documents = Node::Tabs(TabGroup::default());
+        }
+        let active_is_open = self.active_document.as_ref().is_some_and(|d| self.find_document(d).is_some());
+        if !active_is_open {
+            self.active_document = first_group(&self.documents).and_then(|g| g.active_tab()).cloned();
         }
         for w in &mut self.floating {
             w.group.clamp();
@@ -573,6 +611,157 @@ impl<P: Clone + PartialEq> Workspace<P> {
         self.floating.push(FloatingWindow { id, group, pos, size });
         self.normalize();
         id
+    }
+
+    /// Path of the document group containing `document`, and the tab index.
+    pub fn find_document(&self, document: &D) -> Option<(Path, usize)> {
+        find_in(&self.documents, document, &mut Vec::new())
+    }
+
+    /// All open documents, in layout order.
+    pub fn documents(&self) -> Vec<&D> {
+        let mut out = Vec::new();
+        collect(&self.documents, &mut out);
+        out
+    }
+
+    /// The document group at `path` of [`Self::documents`].
+    pub fn document_group(&self, path: &[usize]) -> Option<&TabGroup<D>> {
+        let mut node = &self.documents;
+        for &i in path {
+            node = match node {
+                Node::Split(s) => s.children.get(i)?,
+                _ => return None,
+            };
+        }
+        match node {
+            Node::Tabs(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// Opens `document` as a tab next to the active document and makes it active. A document
+    /// that is already open only becomes active.
+    pub fn open_document(&mut self, document: D) {
+        if self.activate_document(&document) {
+            return;
+        }
+        let (path, index) = match self.active_document.as_ref().and_then(|d| self.find_document(d)) {
+            Some((path, index)) => (path, Some(index + 1)),
+            None => (first_group_path(&self.documents).unwrap_or_default(), None),
+        };
+        self.move_document(document, DocTarget::Into { path, index });
+    }
+
+    /// Makes `document` the visible tab of its group and the active document. Returns `false`
+    /// if it is not open.
+    pub fn activate_document(&mut self, document: &D) -> bool {
+        let Some((path, index)) = self.find_document(document) else {
+            return false;
+        };
+        if let Some(Node::Tabs(g)) = node_mut(&mut self.documents, &path) {
+            g.active = index;
+        }
+        self.active_document = Some(document.clone());
+        true
+    }
+
+    /// Closes `document`. The next tab of its group becomes active. Returns `false` if it was
+    /// not open.
+    pub fn close_document(&mut self, document: &D) -> bool {
+        let Some((path, _)) = self.find_document(document) else {
+            return false;
+        };
+        if let Some(Node::Tabs(g)) = node_mut(&mut self.documents, &path) {
+            g.remove(document);
+            if self.active_document.as_ref() == Some(document) {
+                self.active_document = g.active_tab().cloned();
+            }
+        }
+        self.normalize();
+        true
+    }
+
+    /// Moves `document` (or opens it, if it is not open) to `target` and makes it active.
+    /// Returns `false` if the target does not exist; it then goes into the first group.
+    pub fn move_document(&mut self, document: D, target: DocTarget) -> bool {
+        let target = match (self.find_document(&document), target) {
+            (Some((from, from_index)), DocTarget::Into { path, index: Some(i) }) if from == path && from_index < i => {
+                DocTarget::Into { path, index: Some(i - 1) }
+            }
+            (_, target) => target,
+        };
+        if let Some((from, _)) = self.find_document(&document)
+            && let Some(Node::Tabs(g)) = node_mut(&mut self.documents, &from)
+        {
+            g.remove(&document);
+        }
+        let ok = match target {
+            DocTarget::Into { path, index } => match node_mut(&mut self.documents, &path) {
+                Some(Node::Tabs(g)) => {
+                    let at = index.unwrap_or(g.tabs.len()).min(g.tabs.len());
+                    g.tabs.insert(at, document.clone());
+                    g.active = at;
+                    true
+                }
+                _ => false,
+            },
+            DocTarget::Beside { path, side } => {
+                if node_mut(&mut self.documents, &path).is_some() {
+                    insert_beside(&mut self.documents, &path, side, Node::tabs(vec![document.clone()]));
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !ok {
+            let fallback = first_group_path(&self.documents).unwrap_or_default();
+            match node_mut(&mut self.documents, &fallback) {
+                Some(Node::Tabs(g)) => {
+                    g.tabs.push(document.clone());
+                    g.active = g.tabs.len() - 1;
+                }
+                _ => self.documents = Node::tabs(vec![document.clone()]),
+            }
+        }
+        self.active_document = Some(document);
+        self.normalize();
+        ok
+    }
+}
+
+fn resize_split<T>(root: &mut Node<T>, path: &[usize], index: usize, delta: f32, min_share: f32) {
+    let Some(Node::Split(split)) = node_mut(root, path) else {
+        return;
+    };
+    if index + 1 >= split.shares.len() {
+        return;
+    }
+    let (a, b) = (split.shares[index], split.shares[index + 1]);
+    let min = min_share.min((a + b) / 2.0);
+    let delta = delta.clamp(min - a, b - min);
+    split.shares[index] = a + delta;
+    split.shares[index + 1] = b - delta;
+}
+
+fn first_group_path<T>(node: &Node<T>) -> Option<Path> {
+    match node {
+        Node::Document => None,
+        Node::Tabs(_) => Some(Vec::new()),
+        Node::Split(s) => s.children.iter().enumerate().find_map(|(i, c)| {
+            let mut path = first_group_path(c)?;
+            path.insert(0, i);
+            Some(path)
+        }),
+    }
+}
+
+fn first_group<T>(node: &Node<T>) -> Option<&TabGroup<T>> {
+    match node {
+        Node::Document => None,
+        Node::Tabs(g) => Some(g),
+        Node::Split(s) => s.children.iter().find_map(first_group),
     }
 }
 
@@ -904,6 +1093,63 @@ mod tests {
         let Node::Split(s) = &ws.root else { unreachable!() };
         assert!((s.shares[0] - 0.05).abs() < 1e-5);
         assert!((s.shares[1] - 0.75).abs() < 1e-5);
+    }
+
+    type Docs = Workspace<&'static str, u32>;
+
+    #[test]
+    fn documents_open_next_to_the_active_one() {
+        let mut ws: Docs = Workspace::default();
+        assert_eq!(ws.documents, Node::Tabs(TabGroup::default()));
+        assert_eq!(ws.active_document, None);
+        ws.open_document(1);
+        ws.open_document(2);
+        ws.activate_document(&1);
+        ws.open_document(3);
+        assert_eq!(ws.documents, Node::Tabs(TabGroup { tabs: vec![1, 3, 2], active: 1 }));
+        assert_eq!(ws.active_document, Some(3));
+        // Opening an open document only activates it.
+        ws.open_document(2);
+        assert_eq!(ws.documents(), vec![&1, &3, &2]);
+        assert_eq!(ws.active_document, Some(2));
+    }
+
+    #[test]
+    fn documents_split_and_close() {
+        let mut ws: Docs = Workspace::default();
+        for d in [1, 2, 3] {
+            ws.open_document(d);
+        }
+        assert!(ws.move_document(3, DocTarget::Beside { path: vec![], side: Side::Right }));
+        let Node::Split(s) = &ws.documents else { unreachable!() };
+        assert_eq!(s.axis, Axis::Horizontal);
+        assert_eq!(s.children, vec![Node::Tabs(TabGroup { tabs: vec![1, 2], active: 1 }), Node::tabs(vec![3])]);
+        assert_eq!(ws.find_document(&3), Some((vec![1], 0)));
+
+        // Closing the last document of a group removes the group; the other group's tab
+        // becomes active.
+        assert!(ws.close_document(&3));
+        assert_eq!(ws.documents, Node::Tabs(TabGroup { tabs: vec![1, 2], active: 1 }));
+        assert_eq!(ws.active_document, Some(2));
+        assert!(ws.close_document(&2));
+        assert_eq!(ws.active_document, Some(1));
+        assert!(ws.close_document(&1));
+        assert_eq!(ws.documents, Node::Tabs(TabGroup::default()));
+        assert_eq!(ws.active_document, None);
+        assert!(!ws.close_document(&1));
+    }
+
+    #[test]
+    fn documents_reorder_and_bad_target() {
+        let mut ws: Docs = Workspace::default();
+        for d in [1, 2, 3] {
+            ws.open_document(d);
+        }
+        assert!(ws.move_document(1, DocTarget::Into { path: vec![], index: Some(3) }));
+        assert_eq!(ws.documents(), vec![&2, &3, &1]);
+        assert!(!ws.move_document(4, DocTarget::Into { path: vec![5], index: None }));
+        assert_eq!(ws.documents(), vec![&2, &3, &1, &4]);
+        assert_eq!(ws.active_document, Some(4));
     }
 
     #[test]
