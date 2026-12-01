@@ -21,7 +21,7 @@ egui = { version = "0.37", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]
-eframe = "0.37"
+eframe = { version = "0.37", features = ["persistence"] }
 egui = { version = "0.37", features = ["default_fonts"] }
 egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -35,3 +35,8 @@ missing_docs = "warn"
 unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
+
+[[example]]
+name = "demo"
+# Saves the layout between runs.
+required-features = ["serde"]

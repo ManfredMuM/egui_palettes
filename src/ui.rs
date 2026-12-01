@@ -121,6 +121,9 @@ where
         let rect = ui.available_rect_before_wrap();
         ui.allocate_rect(rect, Sense::hover());
         let ctx = ui.ctx().clone();
+        // Floating windows stay reachable, also after loading a layout from a larger screen.
+        let screen = ctx.content_rect();
+        self.workspace.keep_windows_visible(screen.min.into(), screen.max.into(), 40.0);
         let transient = ctx.data_mut(|d| d.get_temp::<Transient<P, D>>(self.id)).unwrap_or_default();
         let pressed_at = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
 

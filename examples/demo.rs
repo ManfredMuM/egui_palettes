@@ -4,14 +4,16 @@
 //!   split the document area.
 //! - Drag palette tabs or tab bars to see the drop compass, use the pin to auto-hide a group,
 //!   and the Window menu to bring closed palettes back.
+//! - The layout and the documents are saved on exit and restored on the next start
+//!   (eframe's `persistence`); Window → Reset layout goes back to the default.
 //!
-//! `cargo run --example demo`
+//! `cargo run --example demo --features serde`
 
 use std::collections::BTreeMap;
 
 use egui_palettes::{Behavior, DocTarget, DropTarget, Node, Side, Workspace, WorkspaceView};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum Palette {
     Explorer,
     Layers,
@@ -39,6 +41,31 @@ impl Palette {
 
 /// Documents are identified by a number; their text lives in [`Contents::texts`].
 type Doc = u32;
+
+/// Key of the saved state in eframe's storage.
+const STORAGE_KEY: &str = "egui_palettes_demo";
+
+/// Raise this when the default layout changes in a way saved layouts should not keep, e.g.
+/// when a new palette is added: older layouts are then dropped instead of hiding it.
+const LAYOUT_VERSION: u32 = 1;
+
+/// What is saved between runs: the layout and, standing in for files, the documents' texts.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Saved {
+    version: u32,
+    workspace: Workspace<Palette, Doc>,
+    texts: BTreeMap<Doc, String>,
+    next_doc: Doc,
+}
+
+/// [`Saved`] borrowing from the running demo, so that saving does not clone.
+#[derive(serde::Serialize)]
+struct SavedRef<'a> {
+    version: u32,
+    workspace: &'a Workspace<Palette, Doc>,
+    texts: &'a BTreeMap<Doc, String>,
+    next_doc: Doc,
+}
 
 fn default_layout() -> Workspace<Palette, Doc> {
     let mut ws = Workspace::new(Node::row(vec![
@@ -158,6 +185,34 @@ struct Demo {
 }
 
 impl Demo {
+    /// The state of the last run, or the default layout with two new documents.
+    fn load(storage: Option<&dyn eframe::Storage>) -> Self {
+        let saved = storage
+            .and_then(|s| eframe::get_value::<Saved>(s, STORAGE_KEY))
+            .filter(|saved| saved.version == LAYOUT_VERSION);
+        let mut contents = Contents {
+            texts: BTreeMap::new(),
+            next_doc: 1,
+            search: String::new(),
+            opacity: 1.0,
+            visible: [true; 8],
+            log: Vec::new(),
+        };
+        if let Some(saved) = saved {
+            let mut workspace = saved.workspace;
+            // A real application would check that the files still exist.
+            workspace.retain_documents(|doc| saved.texts.contains_key(doc));
+            contents.texts = saved.texts;
+            contents.next_doc = saved.next_doc;
+            contents.log.push("Restored the layout of the last run".to_owned());
+            return Self { workspace, contents };
+        }
+        let mut demo = Self { workspace: default_layout(), contents };
+        demo.new_document();
+        demo.new_document();
+        demo
+    }
+
     fn new_document(&mut self) {
         let doc = self.contents.new_document();
         self.workspace.open_document(doc);
@@ -214,6 +269,16 @@ impl eframe::App for Demo {
             WorkspaceView::new(&mut self.workspace).show(ui, &mut self.contents);
         });
     }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let saved = SavedRef {
+            version: LAYOUT_VERSION,
+            workspace: &self.workspace,
+            texts: &self.contents.texts,
+            next_doc: self.contents.next_doc,
+        };
+        eframe::set_value(storage, STORAGE_KEY, &saved);
+    }
 }
 
 fn main() -> eframe::Result {
@@ -221,24 +286,5 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default().with_inner_size([1200.0, 760.0]),
         ..Default::default()
     };
-    eframe::run_native(
-        "egui_palettes demo",
-        options,
-        Box::new(|_| {
-            let mut demo = Demo {
-                workspace: default_layout(),
-                contents: Contents {
-                    texts: BTreeMap::new(),
-                    next_doc: 1,
-                    search: String::new(),
-                    opacity: 1.0,
-                    visible: [true; 8],
-                    log: Vec::new(),
-                },
-            };
-            demo.new_document();
-            demo.new_document();
-            Ok(Box::new(demo))
-        }),
-    )
+    eframe::run_native("egui_palettes demo", options, Box::new(|cc| Ok(Box::new(Demo::load(cc.storage)))))
 }

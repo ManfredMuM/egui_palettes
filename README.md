@@ -68,10 +68,37 @@ documents keep `D = ()` and draw their main view there. `workspace.active_docume
 document the user last worked in. `Style::from_egui` takes sizes and colours from the
 current egui theme; adjust its fields to match your application.
 
-Try it out:
+## Saving the layout
+
+With the `serde` feature, `Workspace<P, D>` is serializable (`P` and `D` must be as well).
+With eframe's `persistence` feature, saving and restoring it takes a few lines:
+
+```rust
+// In eframe::App:
+fn save(&mut self, storage: &mut dyn eframe::Storage) {
+    eframe::set_value(storage, "layout", &self.workspace);
+}
+
+// When creating the app:
+let mut workspace: Workspace<Palette, Doc> = cc
+    .storage
+    .and_then(|s| eframe::get_value(s, "layout"))
+    .unwrap_or_else(default_layout);
+// Close documents whose files are gone, and drop palettes this version no longer has.
+workspace.retain_documents(|path| std::path::Path::new(path).exists());
+workspace.retain_palettes(|p| Palette::ALL.contains(p));
+```
+
+Only the ids of documents are saved; the application loads their contents again. Saved
+layouts do not know palettes that were added later. Either store a layout version and fall
+back to the default layout when it changes (as the demo does), or dock new palettes after
+loading. `WorkspaceView` moves floating windows back onto the screen if a layout comes
+from a larger screen (`Workspace::keep_windows_visible`).
+
+Try it out. The demo restores its layout and documents on the next start:
 
 ```sh
-cargo run --example demo
+cargo run --example demo --features serde
 ```
 
 ## Compared to egui_dock and egui_tiles

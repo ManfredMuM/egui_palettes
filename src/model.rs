@@ -729,6 +729,50 @@ impl<P: Clone + PartialEq, D: Clone + PartialEq> Workspace<P, D> {
         self.normalize();
         ok
     }
+
+    /// Removes every palette for which `keep` returns `false`, e.g. palettes that a newer
+    /// version of the application no longer has, after loading a saved layout.
+    pub fn retain_palettes(&mut self, mut keep: impl FnMut(&P) -> bool) {
+        let drop: Vec<P> = self.palettes().into_iter().filter(|p| !keep(p)).cloned().collect();
+        for p in &drop {
+            self.detach(p);
+        }
+        self.normalize();
+    }
+
+    /// Closes every document for which `keep` returns `false`, e.g. files that no longer
+    /// exist, after loading a saved layout.
+    pub fn retain_documents(&mut self, mut keep: impl FnMut(&D) -> bool) {
+        let drop: Vec<D> = self.documents().into_iter().filter(|d| !keep(d)).cloned().collect();
+        for d in &drop {
+            if let Some((path, _)) = self.find_document(d)
+                && let Some(Node::Tabs(g)) = node_mut(&mut self.documents, &path)
+            {
+                g.remove(d);
+            }
+        }
+        self.normalize();
+    }
+
+    /// Moves and shrinks floating windows so that they fit into the area from `min` to `max`
+    /// (e.g. a smaller screen than when the layout was saved): the top edge stays inside and
+    /// at least `visible` points of the width. Returns `true` if a window changed.
+    pub fn keep_windows_visible(&mut self, min: [f32; 2], max: [f32; 2], visible: f32) -> bool {
+        let mut changed = false;
+        for w in &mut self.floating {
+            let before = (w.pos, w.size);
+            for axis in 0..2 {
+                let extent = (max[axis] - min[axis]).max(0.0);
+                w.size[axis] = w.size[axis].min(extent).max(1.0);
+                let keep = visible.min(w.size[axis]);
+                let low = if axis == 0 { min[0] - (w.size[0] - keep) } else { min[1] };
+                let high = (max[axis] - keep).max(low);
+                w.pos[axis] = w.pos[axis].clamp(low, high);
+            }
+            changed |= before != (w.pos, w.size);
+        }
+        changed
+    }
 }
 
 fn resize_split<T>(root: &mut Node<T>, path: &[usize], index: usize, delta: f32, min_share: f32) {
@@ -1150,6 +1194,43 @@ mod tests {
         assert!(!ws.move_document(4, DocTarget::Into { path: vec![5], index: None }));
         assert_eq!(ws.documents(), vec![&2, &3, &1, &4]);
         assert_eq!(ws.active_document, Some(4));
+    }
+
+    #[test]
+    fn retain_after_loading() {
+        let mut ws: Docs = Workspace::new(ide().root);
+        ws.float("float", [0.0, 0.0], [10.0, 10.0]);
+        ws.auto_hide(&"props", Side::Right, 200.0);
+        for d in [1, 2, 3] {
+            ws.open_document(d);
+        }
+        ws.move_document(3, DocTarget::Beside { path: vec![], side: Side::Bottom });
+
+        ws.retain_palettes(|p| *p != "layers" && *p != "float" && *p != "props");
+        assert_eq!(ws.palettes(), vec![&"tree"]);
+        assert!(ws.floating.is_empty());
+        assert!(ws.auto_hide.right.is_empty());
+
+        ws.retain_documents(|d| *d != 3 && *d != 1);
+        assert_eq!(ws.documents, Node::tabs(vec![2]));
+        assert_eq!(ws.active_document, Some(2));
+    }
+
+    #[test]
+    fn windows_are_pulled_back_onto_the_screen() {
+        let mut ws = ide();
+        ws.float("a", [1500.0, -50.0], [300.0, 200.0]);
+        ws.float("b", [100.0, 100.0], [2000.0, 200.0]);
+        ws.float("c", [-280.0, 900.0], [300.0, 200.0]);
+        ws.float("d", [10.0, 10.0], [100.0, 100.0]);
+        assert!(ws.keep_windows_visible([0.0, 0.0], [1000.0, 800.0], 40.0));
+        assert_eq!(ws.floating[0].pos, [960.0, 0.0]);
+        assert_eq!(ws.floating[1].size, [1000.0, 200.0]);
+        assert_eq!(ws.floating[1].pos, [100.0, 100.0]);
+        // Partly outside on the left is fine as long as 40 points show.
+        assert_eq!(ws.floating[2].pos, [-260.0, 760.0]);
+        assert_eq!(ws.floating[3].pos, [10.0, 10.0]);
+        assert!(!ws.keep_windows_visible([0.0, 0.0], [1000.0, 800.0], 40.0));
     }
 
     #[test]
