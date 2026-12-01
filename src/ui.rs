@@ -1,5 +1,5 @@
 //! Drawing and interaction: tab groups, documents, separators, floating windows, side bars,
-//! fly-outs and the drop compass.
+//! fly-outs, the drop compass and the Ctrl+Tab switcher.
 //!
 //! Drawing only reads the [`Workspace`]; everything the user does is collected as [`Action`]s
 //! and applied at the end of the frame, so paths stay valid while the trees are drawn.
@@ -10,12 +10,15 @@ use std::marker::PhantomData;
 
 use egui::epaint::TextShape;
 use egui::{
-    Align, Align2, Area, Color32, Context, CornerRadius, CursorIcon, Id, LayerId, Order, Painter, PointerButton, Pos2,
-    Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Align2, Area, Color32, Context, CornerRadius, CursorIcon, Frame, Id, Key, LayerId, Modifiers, Order,
+    Painter, PointerButton, Pos2, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2,
 };
 
 use crate::geometry::{self, LeafKind, Separator};
-use crate::model::{DocTarget, DropTarget, EDGE_SHARE, GroupRef, Location, Path, Side, TabGroup, Workspace};
+use crate::model::{
+    DocTarget, DropTarget, EDGE_SHARE, GroupRef, Location, Maximized, Node, Path, Side, TabGroup, Workspace,
+};
 use crate::style::Style;
 
 /// What the host application provides: titles and contents of its palettes and documents.
@@ -69,8 +72,8 @@ pub trait Behavior<P, D = ()> {
         false
     }
 
-    /// The document area while no document is open; for applications without documents the
-    /// place for their main view.
+    /// The document area while no document is open in it; for applications without documents
+    /// the place for their main view.
     fn empty_area_ui(&mut self, _ui: &mut Ui) {}
 }
 
@@ -91,6 +94,8 @@ pub struct WorkspaceView<'w, P, D = ()> {
     workspace: &'w mut Workspace<P, D>,
     id: Id,
     style: Option<Style>,
+    native_windows: bool,
+    keyboard: bool,
 }
 
 impl<'w, P, D> WorkspaceView<'w, P, D>
@@ -100,7 +105,7 @@ where
 {
     /// A view of `workspace` with the default id and a style derived from egui's visuals.
     pub fn new(workspace: &'w mut Workspace<P, D>) -> Self {
-        Self { workspace, id: Id::unique("egui_palettes"), style: None }
+        Self { workspace, id: Id::unique("egui_palettes"), style: None, native_windows: false, keyboard: true }
     }
 
     /// Distinguishes several workspaces in one application.
@@ -115,15 +120,40 @@ where
         self
     }
 
+    /// Shows floating windows (palettes and documents) as native windows of the operating
+    /// system, so they can be moved out of the application's window, e.g. onto a second
+    /// screen. This needs an egui backend with multiple viewports (eframe on the desktop);
+    /// elsewhere the windows stay inside the workspace as before.
+    ///
+    /// The positions in [`crate::FloatingWindow`] stay relative to the workspace and may lie
+    /// outside of it, so [`Workspace::keep_windows_visible`] is then not applied
+    /// automatically; call it after loading a layout if needed.
+    pub fn native_windows(mut self, native: bool) -> Self {
+        self.native_windows = native;
+        self
+    }
+
+    /// Switches the keyboard shortcuts on or off (on by default): Ctrl+Tab and
+    /// Ctrl+Shift+Tab open a switcher between documents and palettes; releasing Ctrl
+    /// activates the selected one, Escape cancels.
+    pub fn keyboard(mut self, enabled: bool) -> Self {
+        self.keyboard = enabled;
+        self
+    }
+
     /// Draws the workspace into all remaining space of `ui` and applies what the user did.
     pub fn show(self, ui: &mut Ui, behavior: &mut impl Behavior<P, D>) {
         let style = self.style.unwrap_or_else(|| Style::from_egui(ui.style()));
         let rect = ui.available_rect_before_wrap();
         ui.allocate_rect(rect, Sense::hover());
         let ctx = ui.ctx().clone();
-        // Floating windows stay reachable, also after loading a layout from a larger screen.
-        let screen = ctx.content_rect();
-        self.workspace.keep_windows_visible(screen.min.into(), screen.max.into(), 40.0);
+        let origin = ctx.input(|i| i.viewport().inner_rect.map(|r| r.min));
+        let native = (self.native_windows && !ctx.embed_viewports()).then_some(origin).flatten();
+        if native.is_none() {
+            // Floating windows stay reachable, also after loading a layout from a larger screen.
+            let screen = ctx.content_rect();
+            self.workspace.keep_windows_visible(screen.min.into(), screen.max.into(), 40.0);
+        }
         let transient = ctx.data_mut(|d| d.get_temp::<Transient<P, D>>(self.id)).unwrap_or_default();
         let pressed_at = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
 
@@ -137,12 +167,21 @@ where
             hidden_items: Vec::new(),
             dock_rect: rect,
             pressed_at,
+            native,
+            viewport: None,
+            remote: Vec::new(),
         };
+        if self.keyboard {
+            run.keyboard(&ctx);
+        } else {
+            run.tr.switcher = None;
+        }
         run.dock_rect = run.side_bars(ui, rect, behavior);
         run.tree(ui, behavior);
         run.windows(&ctx, behavior);
         run.flyout(&ctx, behavior);
         run.drag_overlay(&ctx);
+        run.switcher(&ctx, behavior);
         let Run { tr, actions, .. } = run;
         ctx.data_mut(|d| d.insert_temp(self.id, tr));
         apply(self.workspace, actions);
@@ -219,6 +258,8 @@ enum Dragged<P, D> {
     Tab(P),
     Group(GroupRef),
     Document(D),
+    /// A floating document window by its tab bar.
+    DocWindow(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -227,7 +268,40 @@ struct DragState<P, D> {
     /// Size of the group it was dragged from; a new floating window gets it.
     size: Vec2,
     label: String,
+    /// Where the drag started, in workspace coordinates.
     origin: Pos2,
+    /// The native window it started in; that window has the pointer until the release.
+    source: Option<u64>,
+}
+
+/// A palette or a document, as listed by the switcher.
+#[derive(Clone, Debug, PartialEq)]
+enum Item<P, D> {
+    Palette(P),
+    Document(D),
+}
+
+#[derive(Clone, Debug)]
+struct Switcher<P, D> {
+    items: Vec<Item<P, D>>,
+    selected: usize,
+}
+
+/// Something to paint for the drop compass, in workspace coordinates.
+#[derive(Clone, Debug)]
+enum Paint {
+    Preview(Rect),
+    Marker(f32, Rect),
+    Button { rect: Rect, side: Option<Side>, edge: bool, hovered: bool },
+}
+
+/// The compass to paint in a native window during the next frame.
+#[derive(Clone, Debug)]
+struct NativeOverlay {
+    window: u64,
+    paints: Vec<Paint>,
+    label: String,
+    pos: Pos2,
 }
 
 /// State between frames that is not part of the layout.
@@ -239,11 +313,23 @@ struct Transient<P, D> {
     focused: Option<P>,
     /// The document area has the focus.
     documents_focused: bool,
+    /// The open overflow menu of a tab bar.
+    overflow: Option<Id>,
+    switcher: Option<Switcher<P, D>>,
+    native_overlay: Option<NativeOverlay>,
 }
 
 impl<P, D> Default for Transient<P, D> {
     fn default() -> Self {
-        Self { drag: None, flyout: None, focused: None, documents_focused: false }
+        Self {
+            drag: None,
+            flyout: None,
+            focused: None,
+            documents_focused: false,
+            overflow: None,
+            switcher: None,
+            native_overlay: None,
+        }
     }
 }
 
@@ -253,6 +339,13 @@ enum Hit {
     Document(DocTarget),
 }
 
+/// A floating window: with palettes or with documents, by index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Win {
+    Palettes(usize),
+    Documents(usize),
+}
+
 #[derive(Debug)]
 enum Action<P, D> {
     Activate(GroupRef, usize),
@@ -260,11 +353,14 @@ enum Action<P, D> {
     AutoHide { group: GroupRef, side: Side, size: f32 },
     Restore { palette: P, share: f32 },
     Resize { documents: bool, split: Path, index: usize, delta: f32, min: f32 },
-    MoveWindow(usize, Vec2),
-    ResizeWindow(usize, Vec2),
+    MoveWindow(Win, Vec2),
+    PlaceWindow(Win, Pos2),
+    ResizeWindow(Win, Vec2),
     HiddenSize { side: Side, group: usize, size: f32 },
     ActivateDocument(D),
     CloseDocument(D),
+    ToggleMaximize(Maximized<P>),
+    Focus(Item<P, D>),
     Drop { what: Dragged<P, D>, hit: Option<Hit>, pos: Pos2, size: Vec2 },
 }
 
@@ -278,7 +374,7 @@ enum ZoneKind {
     Documents,
 }
 
-/// A place something can be dropped on.
+/// A place something can be dropped on, in workspace coordinates.
 struct Zone {
     kind: ZoneKind,
     group: Option<GroupRef>,
@@ -287,6 +383,19 @@ struct Zone {
     rect: Rect,
     bar: Option<Rect>,
     tabs: Vec<Rect>,
+    /// The native window it is in.
+    native: Option<u64>,
+}
+
+impl Zone {
+    fn translate(mut self, offset: Vec2) -> Self {
+        self.rect = self.rect.translate(offset);
+        self.bar = self.bar.map(|b| b.translate(offset));
+        for t in &mut self.tabs {
+            *t = t.translate(offset);
+        }
+        self
+    }
 }
 
 /// What happened in a tab group during this frame.
@@ -295,6 +404,7 @@ struct GroupOut<T> {
     tabs: Vec<Rect>,
     background: Response,
     pressed: bool,
+    double_clicked: bool,
     activate: Option<usize>,
     close: Option<T>,
     drag_tab: Option<(T, String)>,
@@ -314,6 +424,14 @@ struct Run<'a, P, D> {
     hidden_items: Vec<Rect>,
     dock_rect: Rect,
     pressed_at: Option<Pos2>,
+    /// Screen position of the workspace's window if floating windows are native windows.
+    native: Option<Pos2>,
+    /// While a native window is drawn: its id and the offset from its coordinates to the
+    /// workspace's.
+    viewport: Option<(u64, Vec2)>,
+    /// The pointer in each native window: position in workspace coordinates, primary button
+    /// down.
+    remote: Vec<(u64, Option<Pos2>, bool)>,
 }
 
 impl<P, D> Run<'_, P, D>
@@ -397,11 +515,16 @@ where
         inner
     }
 
-    /// Draws the palette tree: the document area, palette groups and separators.
+    /// Draws the palette tree (or its maximized part): the document area, palette groups and
+    /// separators.
     fn tree(&mut self, ui: &mut Ui, behavior: &mut impl Behavior<P, D>) {
         let ws = self.ws;
         let (mut leaves, mut separators) = (Vec::new(), Vec::new());
-        geometry::layout(&ws.root, self.dock_rect, self.style.gap, &mut Vec::new(), &mut leaves, &mut separators);
+        let (root, mut start) = match ws.maximized_path().and_then(|p| Some((ws.node(&p)?, p))) {
+            Some(maximized) => maximized,
+            None => (&ws.root, Vec::new()),
+        };
+        geometry::layout(root, self.dock_rect, self.style.gap, &mut start, &mut leaves, &mut separators);
         // The groups cover everything else, so this only shows in the gaps between them.
         ui.painter().rect_filled(self.dock_rect, 0, self.style.separator_fill);
         for leaf in leaves {
@@ -414,6 +537,7 @@ where
                         rect: leaf.rect,
                         bar: None,
                         tabs: Vec::new(),
+                        native: None,
                     });
                     self.document_area(ui, leaf.rect, behavior);
                 }
@@ -431,53 +555,34 @@ where
         self.separators(ui, separators, false);
     }
 
-    /// Draws the document groups, or the empty area if no document is open.
+    /// Draws the document groups, or the empty area if no document is docked.
     fn document_area(&mut self, ui: &mut Ui, rect: Rect, behavior: &mut impl Behavior<P, D>) {
         let ws = self.ws;
-        if ws.documents().is_empty() {
+        if matches!(&ws.documents, Node::Tabs(g) if g.tabs.is_empty()) {
             let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("egui_palettes_empty_area"));
             child.set_clip_rect(rect.intersect(ui.clip_rect()));
             behavior.empty_area_ui(&mut child);
+            // Floating documents can come back into the empty area.
+            self.zones.push(Zone {
+                kind: ZoneKind::Documents,
+                group: Some(GroupRef::Docked(Vec::new())),
+                path: Some(Vec::new()),
+                rect,
+                bar: None,
+                tabs: Vec::new(),
+                native: None,
+            });
             return;
         }
         let (mut leaves, mut separators) = (Vec::new(), Vec::new());
         geometry::layout(&ws.documents, rect, self.style.gap, &mut Vec::new(), &mut leaves, &mut separators);
         for leaf in leaves {
-            let Some(group) = ws.document_group(&leaf.path) else {
+            let group_ref = GroupRef::Docked(leaf.path);
+            let Some(group) = ws.document_group(&group_ref) else {
                 continue;
             };
-            let focused = self.tr.documents_focused
-                && group.active_tab().is_some()
-                && group.active_tab() == ws.active_document.as_ref();
-            let mut items = Documents(&mut *behavior, PhantomData);
-            let out = self.group_ui(ui, leaf.rect, ("document_group", &leaf.path), group, focused, false, &mut items);
-            if out.pressed {
-                self.tr.documents_focused = true;
-                self.tr.focused = None;
-                if let Some(d) = group.active_tab()
-                    && ws.active_document.as_ref() != Some(d)
-                {
-                    self.actions.push(Action::ActivateDocument(d.clone()));
-                }
-            }
-            if let Some(d) = out.activate.and_then(|i| group.tabs.get(i)) {
-                self.actions.push(Action::ActivateDocument(d.clone()));
-            }
-            if let Some(d) = out.close {
-                self.actions.push(Action::CloseDocument(d));
-            }
-            if let Some((d, label)) = out.drag_tab {
-                self.start_drag(ui.ctx(), Dragged::Document(d.clone()), leaf.rect.size(), label);
-                self.actions.push(Action::ActivateDocument(d));
-            }
-            self.zones.push(Zone {
-                kind: ZoneKind::Documents,
-                group: None,
-                path: Some(leaf.path),
-                rect: leaf.rect,
-                bar: Some(out.bar),
-                tabs: out.tabs,
-            });
+            let (zone, _) = self.document_group(ui, leaf.rect, group_ref, group, behavior);
+            self.zones.push(zone);
         }
         self.separators(ui, separators, true);
     }
@@ -536,6 +641,12 @@ where
         if let Some(p) = out.close {
             self.actions.push(Action::Remove(p));
         }
+        if docked
+            && out.double_clicked
+            && let Some(p) = group.active_tab()
+        {
+            self.actions.push(Action::ToggleMaximize(Maximized::Group(p.clone())));
+        }
         if let Some((p, label)) = out.drag_tab {
             if let Some(i) = group.position(&p) {
                 self.actions.push(Action::Activate(group_ref.clone(), i));
@@ -561,11 +672,74 @@ where
             rect,
             bar: Some(out.bar),
             tabs: out.tabs,
+            native: None,
         };
         (zone, out.background)
     }
 
-    /// Draws a tab group with its tab bar and the visible item.
+    /// Draws a document group, docked or floating, and turns what happened into actions.
+    fn document_group(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        group_ref: GroupRef,
+        group: &TabGroup<D>,
+        behavior: &mut impl Behavior<P, D>,
+    ) -> (Zone, Response) {
+        let ws = self.ws;
+        let focused = self.tr.documents_focused
+            && group.active_tab().is_some()
+            && group.active_tab() == ws.active_document.as_ref();
+        let mut items = Documents(&mut *behavior, PhantomData);
+        let out = self.group_ui(ui, rect, ("document_group", &group_ref), group, focused, false, &mut items);
+        if out.pressed {
+            self.tr.documents_focused = true;
+            self.tr.focused = None;
+            if let Some(d) = group.active_tab()
+                && ws.active_document.as_ref() != Some(d)
+            {
+                self.actions.push(Action::ActivateDocument(d.clone()));
+            }
+        }
+        if let Some(d) = out.activate.and_then(|i| group.tabs.get(i)) {
+            self.actions.push(Action::ActivateDocument(d.clone()));
+        }
+        if let Some(d) = out.close {
+            self.actions.push(Action::CloseDocument(d));
+        }
+        if let Some((d, label)) = out.drag_tab {
+            self.start_drag(ui.ctx(), Dragged::Document(d.clone()), rect.size(), label);
+            self.actions.push(Action::ActivateDocument(d));
+        }
+        let path = match &group_ref {
+            GroupRef::Docked(path) => {
+                if out.double_clicked {
+                    self.actions.push(Action::ToggleMaximize(Maximized::Documents));
+                }
+                Some(path.clone())
+            }
+            GroupRef::Floating(i) => {
+                if out.background.drag_started() {
+                    let label = group.tabs.iter().map(|d| behavior.document_title(d)).collect::<Vec<_>>().join(", ");
+                    self.start_drag(ui.ctx(), Dragged::DocWindow(*i), rect.size(), label);
+                }
+                None
+            }
+        };
+        let zone = Zone {
+            kind: ZoneKind::Documents,
+            group: Some(group_ref),
+            path,
+            rect,
+            bar: Some(out.bar),
+            tabs: out.tabs,
+            native: None,
+        };
+        (zone, out.background)
+    }
+
+    /// Draws a tab group with its tab bar and the visible item. Tabs that do not fit are
+    /// listed in an overflow menu; the visible tab always shows.
     #[allow(clippy::too_many_arguments)]
     fn group_ui<T: Clone + Eq + Hash + Debug>(
         &mut self,
@@ -582,11 +756,13 @@ where
         let body = Rect::from_min_max(pos2(rect.left(), bar.bottom()), rect.max);
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         let key = self.id.with(key);
+        let background = ui.interact(bar, key.with("bar"), Sense::click_and_drag());
         let mut out = GroupOut {
             bar,
             tabs: Vec::with_capacity(group.tabs.len()),
-            background: ui.interact(bar, key.with("bar"), Sense::click_and_drag()),
-            pressed: self.pressed_at.is_some() && ui.rect_contains_pointer(rect),
+            double_clicked: background.double_clicked(),
+            background,
+            pressed: ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(rect),
             activate: None,
             close: None,
             drag_tab: None,
@@ -595,12 +771,15 @@ where
 
         painter.rect_filled(rect, 0, s.body_fill);
         painter.rect_filled(bar, 0, s.bar_fill);
-        let mut x = bar.left();
+
+        // Measure all tabs, then decide which fit.
+        let active = group.active.min(group.tabs.len().saturating_sub(1));
+        let mut titles = Vec::with_capacity(group.tabs.len());
+        let mut tabs = Vec::with_capacity(group.tabs.len());
         for (i, item) in group.tabs.iter().enumerate() {
-            let active = i == group.active;
             let title = items.title(item);
             let closable = items.closable(item);
-            let color = match (active, focused) {
+            let color = match (i == active, focused) {
                 (true, true) => s.text_on_accent,
                 (true, false) => s.text_active,
                 _ => s.text,
@@ -608,35 +787,77 @@ where
             let galley = painter.layout_no_wrap(title.clone(), s.font.clone(), color);
             let close_width = if closable { s.button_size + 4.0 } else { 0.0 };
             let width = galley.size().x + 2.0 * s.tab_padding + close_width;
+            titles.push(title);
+            tabs.push((closable, color, galley, width));
+        }
+        let button = s.tab_height;
+        let pin_shown = pin && bar.width() > button;
+        let mut room = bar.width() - if pin_shown { button } else { 0.0 };
+        let length = |tabs: &[(bool, Color32, std::sync::Arc<egui::Galley>, f32)]| {
+            tabs.iter().map(|t| t.3 + 1.0).sum::<f32>() - 1.0
+        };
+        let overflow = tabs.len() > 1 && length(&tabs) > room;
+        if overflow {
+            room = (room - button).max(0.0);
+        }
+        let mut first = 0;
+        while overflow && first < active && length(&tabs[first..=active]) > room {
+            first += 1;
+        }
+        let end = bar.left() + room;
+        let tab_painter = painter.with_clip_rect(painter.clip_rect().intersect(bar.with_max_x(end)));
+
+        let mut x = bar.left();
+        let mut cut = false;
+        for (i, (item, (closable, color, galley, width))) in group.tabs.iter().zip(tabs).enumerate() {
+            // Tabs out of view get empty rectangles at the ends, so that drop positions count
+            // them.
+            if i < first {
+                out.tabs.push(Rect::from_min_size(bar.min, vec2(0.0, bar.height())));
+                continue;
+            }
+            cut |= i > first && x + width > end;
+            if cut {
+                out.tabs.push(Rect::from_min_size(pos2(x, bar.top()), vec2(0.0, bar.height())));
+                continue;
+            }
+            let is_active = i == active;
             let tab = Rect::from_min_size(pos2(x, bar.top()), vec2(width, bar.height()));
-            let resp = ui.interact(tab, self.id.with((items.kind(), "tab", item)), Sense::click_and_drag());
-            let hovered = ui.rect_contains_pointer(tab);
+            let resp = ui.interact(
+                tab.intersect(bar.with_max_x(end)),
+                self.id.with((items.kind(), "tab", item)),
+                Sense::click_and_drag(),
+            );
+            let hovered = ui.rect_contains_pointer(tab.intersect(bar.with_max_x(end)));
             if resp.clicked() {
                 out.activate = Some(i);
             }
-            if resp.drag_started() {
-                out.drag_tab = Some((item.clone(), title));
+            if resp.double_clicked() {
+                out.double_clicked = true;
             }
-            let fill = if active {
+            if resp.drag_started() {
+                out.drag_tab = Some((item.clone(), titles[i].clone()));
+            }
+            let fill = if is_active {
                 if focused { s.accent } else { s.tab_active_fill }
             } else if hovered {
                 s.tab_hover_fill
             } else {
                 Color32::TRANSPARENT
             };
-            painter.rect_filled(tab, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill);
-            painter.galley(pos2(tab.left() + s.tab_padding, tab.center().y - galley.size().y / 2.0), galley, color);
+            tab_painter.rect_filled(tab, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill);
+            tab_painter.galley(pos2(tab.left() + s.tab_padding, tab.center().y - galley.size().y / 2.0), galley, color);
             if closable {
                 let close = Rect::from_center_size(
                     pos2(tab.right() - s.tab_padding / 2.0 - s.button_size / 2.0, tab.center().y),
                     Vec2::splat(s.button_size),
                 );
                 let close_resp = ui.interact(close, self.id.with((items.kind(), "close", item)), Sense::click());
-                if active || hovered {
+                if is_active || hovered {
                     if close_resp.hovered() {
-                        painter.rect_filled(close, 2, s.tab_hover_fill);
+                        tab_painter.rect_filled(close, 2, s.tab_hover_fill);
                     }
-                    draw_x(&painter, close, color);
+                    draw_x(&tab_painter, close, color);
                 }
                 if (close_resp.clicked() || resp.clicked_by(PointerButton::Middle)) && items.on_close(item) {
                     out.close = Some(item.clone());
@@ -651,10 +872,17 @@ where
             Stroke::new(2.0, if focused { s.accent } else { s.tab_active_fill }),
         );
 
-        let pin_width = s.tab_height;
-        if pin && bar.width() > pin_width {
+        if overflow {
+            let rect =
+                Rect::from_center_size(pos2(end + button / 2.0, bar.center().y), Vec2::splat(s.button_size + 2.0));
+            if let Some(i) = self.overflow_menu(ui, &painter, rect, key.with("overflow"), &titles, active) {
+                out.activate = Some(i);
+            }
+        }
+
+        if pin_shown {
             let rect = Rect::from_center_size(
-                pos2(bar.right() - pin_width / 2.0, bar.center().y),
+                pos2(bar.right() - button / 2.0, bar.center().y),
                 Vec2::splat(s.button_size + 2.0),
             );
             let resp = ui.interact(rect, key.with("pin"), Sense::click()).on_hover_text("Auto hide");
@@ -671,10 +899,60 @@ where
         out
     }
 
+    /// The button at the end of a full tab bar and its menu of all tabs. Returns the tab
+    /// picked from the menu.
+    fn overflow_menu(
+        &mut self,
+        ui: &mut Ui,
+        painter: &Painter,
+        button: Rect,
+        id: Id,
+        titles: &[String],
+        active: usize,
+    ) -> Option<usize> {
+        let s = self.style;
+        let resp = ui.interact(button, id, Sense::click()).on_hover_text("All tabs");
+        let open = self.tr.overflow == Some(id);
+        if resp.hovered() || open {
+            painter.rect_filled(button, 2, s.tab_hover_fill);
+        }
+        draw_chevron(painter, button, s.text);
+        if resp.clicked() {
+            self.tr.overflow = if open { None } else { Some(id) };
+        }
+        if self.tr.overflow != Some(id) {
+            return None;
+        }
+        let mut picked = None;
+        let menu = Area::new(id.with("menu"))
+            .order(Order::Foreground)
+            .fixed_pos(button.right_bottom())
+            .pivot(Align2::RIGHT_TOP)
+            .show(ui.ctx(), |ui| {
+                Frame::menu(ui.style()).show(ui, |ui| {
+                    for (i, title) in titles.iter().enumerate() {
+                        if ui.selectable_label(i == active, title).clicked() {
+                            picked = Some(i);
+                        }
+                    }
+                });
+            });
+        let pressed_outside = ui.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.press_origin().is_some_and(|p| !menu.response.rect.contains(p) && !button.contains(p))
+        });
+        if picked.is_some() || pressed_outside || ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.tr.overflow = None;
+        }
+        picked
+    }
+
     fn start_drag(&mut self, ctx: &Context, what: Dragged<P, D>, size: Vec2, label: String) {
-        let origin = ctx.input(|i| i.pointer.press_origin().or(i.pointer.latest_pos())).unwrap_or_default();
-        self.tr.drag = Some(DragState { what, size, label, origin });
+        let offset = self.viewport.map_or(Vec2::ZERO, |v| v.1);
+        let origin = ctx.input(|i| i.pointer.press_origin().or(i.pointer.latest_pos())).unwrap_or_default() + offset;
+        self.tr.drag = Some(DragState { what, size, label, origin, source: self.viewport.map(|v| v.0) });
         self.tr.flyout = None;
+        self.tr.overflow = None;
     }
 
     /// Shows an item's contents in `rect`.
@@ -698,48 +976,166 @@ where
         }
     }
 
-    /// Draws the floating windows, each in its own egui area.
+    /// Draws the floating windows: palettes, then documents.
     fn windows(&mut self, ctx: &Context, behavior: &mut impl Behavior<P, D>) {
+        for i in 0..self.ws.floating.len() {
+            self.window(ctx, Win::Palettes(i), behavior);
+        }
+        for i in 0..self.ws.floating_documents.len() {
+            self.window(ctx, Win::Documents(i), behavior);
+        }
+    }
+
+    /// Draws one floating window, in its own egui area or as a native window.
+    fn window(&mut self, ctx: &Context, win: Win, behavior: &mut impl Behavior<P, D>) {
+        let ws = self.ws;
+        let (id, pos, size, title) = match win {
+            Win::Palettes(i) => {
+                let w = &ws.floating[i];
+                (w.id, w.pos, w.size, w.group.active_tab().map(|p| behavior.title(p)))
+            }
+            Win::Documents(i) => {
+                let w = &ws.floating_documents[i];
+                (w.id, w.pos, w.size, w.group.active_tab().map(|d| behavior.document_title(d)))
+            }
+        };
+        let (pos, size) = (pos2(pos[0], pos[1]), vec2(size[0], size[1]));
+        let dragged = match (&self.tr.drag, win) {
+            (Some(DragState { what: Dragged::Group(GroupRef::Floating(j)), .. }), Win::Palettes(i))
+            | (Some(DragState { what: Dragged::DocWindow(j), .. }), Win::Documents(i)) => *j == i,
+            _ => false,
+        };
+        if let Some(origin) = self.native {
+            let builder = ViewportBuilder::default()
+                .with_title(title.unwrap_or_default())
+                .with_position(origin + pos.to_vec2())
+                .with_inner_size(size)
+                .with_decorations(false)
+                .with_taskbar(false);
+            let viewport = ViewportId::from_hash_of(self.id.with(("window", id)));
+            ctx.show_viewport_immediate(viewport, builder, |ui, _| {
+                self.native_window(ui, win, id, pos, dragged, behavior);
+            });
+            return;
+        }
+        Area::new(self.id.with(("window", id))).order(Order::Middle).fixed_pos(pos).constrain(false).show(ctx, |ui| {
+            let rect = Rect::from_min_size(ui.max_rect().min, size);
+            ui.allocate_rect(rect, Sense::hover());
+            ui.painter().add(self.style.shadow.as_shape(rect, CornerRadius::same(3)));
+            let (zone, background, resize) = self.window_contents(ui, rect, win, id, behavior);
+            if background.dragged() {
+                self.actions.push(Action::MoveWindow(win, background.drag_delta()));
+            }
+            if let Some(delta) = resize {
+                self.actions.push(Action::ResizeWindow(win, delta));
+            }
+            if !dragged {
+                self.zones.push(zone);
+            }
+        });
+    }
+
+    /// The contents of a native window. Its pointer is converted to workspace coordinates,
+    /// so that drags out of it work like drags in the workspace.
+    fn native_window(
+        &mut self,
+        ui: &mut Ui,
+        win: Win,
+        id: u64,
+        pos: Pos2,
+        dragged: bool,
+        behavior: &mut impl Behavior<P, D>,
+    ) {
+        let ctx = ui.ctx().clone();
+        let (inner, close, pointer, down, press) = ctx.input(|i| {
+            (
+                i.viewport().inner_rect,
+                i.viewport().close_requested(),
+                i.pointer.latest_pos(),
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+            )
+        });
+        let origin = self.native.unwrap_or_default();
+        let offset = inner.map_or(pos.to_vec2(), |r| r.min - origin);
+        self.remote.push((id, pointer.map(|p| p + offset), down));
+        self.viewport = Some((id, offset));
+
+        let rect = ui.max_rect();
+        let (zone, background, resize) = self.window_contents(ui, rect, win, id, behavior);
+        if background.dragged()
+            && let (Some(pointer), Some(press)) = (pointer, press)
+        {
+            // The window follows the pointer; the point grabbed stays under it.
+            self.actions.push(Action::PlaceWindow(win, pointer + offset - (press - rect.min)));
+        }
+        if let Some(delta) = resize {
+            self.actions.push(Action::ResizeWindow(win, delta));
+        }
+        if !dragged {
+            let mut zone = zone.translate(offset);
+            zone.native = Some(id);
+            self.zones.push(zone);
+        }
+        if let Some(overlay) = self.tr.native_overlay.as_ref().filter(|o| o.window == id) {
+            let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, self.id.with("drag_overlay")));
+            paint_compass(&painter, self.style, &overlay.paints, -offset);
+            draw_drag_label(&painter, self.style, &overlay.label, overlay.pos - offset);
+        }
+        if close {
+            // Closing the window closes its tabs, as far as the application agrees.
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            match win {
+                Win::Palettes(i) => {
+                    for p in &self.ws.floating[i].group.tabs {
+                        if behavior.closable(p) && behavior.on_close(p) {
+                            self.actions.push(Action::Remove(p.clone()));
+                        }
+                    }
+                }
+                Win::Documents(i) => {
+                    for d in &self.ws.floating_documents[i].group.tabs {
+                        if behavior.document_closable(d) && behavior.on_close_document(d) {
+                            self.actions.push(Action::CloseDocument(d.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        self.viewport = None;
+    }
+
+    /// The tab group, resize grip and border of a floating window. Returns the drop zone, the
+    /// response of the tab bar background and how far the grip was dragged.
+    fn window_contents(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        win: Win,
+        id: u64,
+        behavior: &mut impl Behavior<P, D>,
+    ) -> (Zone, Response, Option<Vec2>) {
         let ws = self.ws;
         let s = self.style;
-        for (i, window) in ws.floating.iter().enumerate() {
-            let dragged =
-                matches!(&self.tr.drag, Some(DragState { what: Dragged::Group(GroupRef::Floating(j)), .. }) if *j == i);
-            let size = vec2(window.size[0], window.size[1]);
-            Area::new(self.id.with(("window", window.id)))
-                .order(Order::Middle)
-                .fixed_pos(pos2(window.pos[0], window.pos[1]))
-                .constrain(false)
-                .show(ctx, |ui| {
-                    let rect = Rect::from_min_size(ui.max_rect().min, size);
-                    ui.allocate_rect(rect, Sense::hover());
-                    ui.painter().add(s.shadow.as_shape(rect, CornerRadius::same(3)));
-                    let (zone, background) =
-                        self.palette_group(ui, rect, GroupRef::Floating(i), &window.group, false, behavior);
-                    if background.dragged() {
-                        self.actions.push(Action::MoveWindow(i, background.drag_delta()));
-                    }
-                    let grip = Rect::from_min_max(rect.max - Vec2::splat(12.0), rect.max);
-                    let grip_resp = ui.interact(grip, self.id.with(("grip", window.id)), Sense::drag());
-                    if grip_resp.hovered() || grip_resp.dragged() {
-                        ctx.set_cursor_icon(CursorIcon::ResizeSouthEast);
-                    }
-                    if grip_resp.dragged() {
-                        self.actions.push(Action::ResizeWindow(i, grip_resp.drag_delta()));
-                    }
-                    for k in 1..=3 {
-                        let d = k as f32 * 3.0;
-                        ui.painter().line_segment(
-                            [rect.max - vec2(d, 1.5), rect.max - vec2(1.5, d)],
-                            Stroke::new(1.0, s.border),
-                        );
-                    }
-                    ui.painter().rect_stroke(rect, 0, Stroke::new(1.0, s.border), StrokeKind::Inside);
-                    if !dragged {
-                        self.zones.push(zone);
-                    }
-                });
+        let (zone, background) = match win {
+            Win::Palettes(i) => {
+                self.palette_group(ui, rect, GroupRef::Floating(i), &ws.floating[i].group, false, behavior)
+            }
+            Win::Documents(i) => {
+                self.document_group(ui, rect, GroupRef::Floating(i), &ws.floating_documents[i].group, behavior)
+            }
+        };
+        let grip = Rect::from_min_max(rect.max - Vec2::splat(12.0), rect.max);
+        let grip_resp = ui.interact(grip, self.id.with(("grip", id)), Sense::drag());
+        if grip_resp.hovered() || grip_resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeSouthEast);
         }
+        for k in 1..=3 {
+            let d = k as f32 * 3.0;
+            ui.painter().line_segment([rect.max - vec2(d, 1.5), rect.max - vec2(1.5, d)], Stroke::new(1.0, s.border));
+        }
+        ui.painter().rect_stroke(rect, 0, Stroke::new(1.0, s.border), StrokeKind::Inside);
+        (zone, background, grip_resp.dragged().then(|| grip_resp.drag_delta()))
     }
 
     /// Draws the fly-out of an auto-hidden palette.
@@ -841,9 +1237,14 @@ where
     /// While something is dragged: the compass, the preview and, on release, the drop.
     fn drag_overlay(&mut self, ctx: &Context) {
         let Some(drag) = self.tr.drag.clone() else {
+            self.tr.native_overlay = None;
             return;
         };
-        let (pos, down) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+        let (pos, down) = match drag.source {
+            None => ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down())),
+            Some(window) => self.remote.iter().find(|r| r.0 == window).map_or((None, false), |r| (r.1, r.2)),
+        };
+        self.tr.native_overlay = None;
         let Some(pos) = pos else {
             if !down {
                 self.tr.drag = None;
@@ -856,40 +1257,46 @@ where
             }
             return;
         }
-        let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, self.id.with("drag_overlay")));
-        let documents = matches!(drag.what, Dragged::Document(_));
-        let hit = self.drop_target(pos, &painter, documents);
-
-        let s = self.style;
-        let galley = painter.layout_no_wrap(drag.label.clone(), s.font.clone(), s.text_active);
-        let label = Rect::from_min_size(pos + vec2(14.0, 14.0), galley.size() + vec2(12.0, 6.0));
-        painter.rect_filled(label, 3, s.compass_fill);
-        painter.rect_stroke(label, 3, Stroke::new(1.0, s.border), StrokeKind::Inside);
-        painter.galley(label.min + vec2(6.0, 3.0), galley, s.text_active);
+        let documents = matches!(drag.what, Dragged::Document(_) | Dragged::DocWindow(_));
+        let (hit, paints, native) = self.drop_target(pos, documents);
+        match native {
+            Some(window) => {
+                self.tr.native_overlay = Some(NativeOverlay { window, paints, label: drag.label.clone(), pos });
+            }
+            None => {
+                let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, self.id.with("drag_overlay")));
+                paint_compass(&painter, self.style, &paints, Vec2::ZERO);
+                draw_drag_label(&painter, self.style, &drag.label, pos);
+            }
+        }
         ctx.set_cursor_icon(CursorIcon::Grabbing);
 
         if !down {
             self.actions.push(Action::Drop { what: drag.what, hit, pos, size: drag.size });
             self.tr.drag = None;
+            self.tr.native_overlay = None;
         }
     }
 
-    /// Finds the drop target under `pos` and paints the compass and the preview. Documents
-    /// only land in document groups, palettes everywhere else.
-    fn drop_target(&self, pos: Pos2, painter: &Painter, documents: bool) -> Option<Hit> {
+    /// Finds the drop target under `pos` and what to paint for it: the compass and the
+    /// preview, and the native window to paint them in. Documents only land in document
+    /// groups, palettes everywhere else.
+    fn drop_target(&self, pos: Pos2, documents: bool) -> (Option<Hit>, Vec<Paint>, Option<u64>) {
         let s = self.style;
         let mut hit = None;
         let mut preview = None;
         let mut marker = None;
+        let mut native = None;
         let mut buttons: Vec<(Rect, Option<Side>, bool)> = Vec::new();
 
         let wanted = |kind: ZoneKind| (kind == ZoneKind::Documents) == documents;
         if let Some(zone) = self.zones.iter().rev().find(|z| wanted(z.kind) && z.rect.contains(pos)) {
-            let into = |index| match (zone.kind, &zone.group, &zone.path) {
-                (ZoneKind::Documents, _, Some(path)) => {
-                    Some(Hit::Document(DocTarget::Into { path: path.clone(), index }))
+            native = zone.native;
+            let into = |index| match (zone.kind, &zone.group) {
+                (ZoneKind::Documents, Some(group)) => {
+                    Some(Hit::Document(DocTarget::Into { group: group.clone(), index }))
                 }
-                (_, Some(group), _) => Some(Hit::Palette(DropTarget::Into { group: group.clone(), index })),
+                (_, Some(group)) => Some(Hit::Palette(DropTarget::Into { group: group.clone(), index })),
                 _ => None,
             };
             if let Some(bar) = zone.bar
@@ -904,7 +1311,7 @@ where
                 preview = Some(zone.rect);
                 marker = Some((x, bar));
             }
-            let middle = zone.group.is_some() || zone.kind == ZoneKind::Documents;
+            let middle = zone.group.is_some();
             for (side, rect) in geometry::compass(zone.rect.center(), s.compass_button, zone.path.is_some(), middle) {
                 buttons.push((rect, side, false));
                 if !rect.contains(pos) {
@@ -927,7 +1334,8 @@ where
                 }
             }
         }
-        if !documents {
+        // The edge buttons belong to the workspace; a native window above it would hide them.
+        if !documents && native.is_none() {
             for (side, rect) in geometry::edge_buttons(self.dock_rect, s.compass_button) {
                 buttons.push((rect, Some(side), true));
                 if rect.contains(pos) {
@@ -937,18 +1345,136 @@ where
             }
         }
 
-        if let Some(rect) = preview {
-            painter.rect_filled(rect, 2, s.preview_fill);
-            painter.rect_stroke(rect, 2, Stroke::new(1.0, s.accent), StrokeKind::Inside);
-        }
-        if let Some((x, bar)) = marker {
-            painter.vline(x, bar.y_range(), Stroke::new(2.0, s.accent));
-        }
-        for (rect, side, edge) in buttons {
-            draw_compass_button(painter, s, rect, side, edge, rect.contains(pos));
-        }
-        hit
+        let mut paints = Vec::new();
+        paints.extend(preview.map(Paint::Preview));
+        paints.extend(marker.map(|(x, bar)| Paint::Marker(x, bar)));
+        paints.extend(buttons.into_iter().map(|(rect, side, edge)| Paint::Button {
+            rect,
+            side,
+            edge,
+            hovered: rect.contains(pos),
+        }));
+        (hit, paints, native)
     }
+
+    /// Ctrl+Tab and Ctrl+Shift+Tab: opens the switcher or moves its selection; releasing Ctrl
+    /// activates the selected item.
+    fn keyboard(&mut self, ctx: &Context) {
+        let (back, forward) = ctx.input_mut(|i| {
+            (i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab), i.consume_key(Modifiers::CTRL, Key::Tab))
+        });
+        if back || forward {
+            let step = if back { -1 } else { 1 };
+            match &mut self.tr.switcher {
+                Some(sw) => sw.selected = cycle(sw.selected, step, sw.items.len()),
+                None => {
+                    let items = self.switcher_items();
+                    if !items.is_empty() {
+                        let current = self.current_item().and_then(|c| items.iter().position(|i| *i == c));
+                        let selected = match current {
+                            Some(c) => cycle(c, step, items.len()),
+                            None if forward => 0,
+                            None => items.len() - 1,
+                        };
+                        self.tr.switcher = Some(Switcher { items, selected });
+                    }
+                }
+            }
+        }
+        let Some(sw) = &self.tr.switcher else {
+            return;
+        };
+        let (ctrl, escape) = ctx.input(|i| (i.modifiers.ctrl, i.key_pressed(Key::Escape)));
+        if escape {
+            self.tr.switcher = None;
+        } else if !ctrl {
+            let item = sw.items.get(sw.selected).cloned();
+            self.tr.switcher = None;
+            if let Some(item) = item {
+                self.focus(item);
+            }
+        }
+    }
+
+    /// Documents, then palettes, in layout order.
+    fn switcher_items(&self) -> Vec<Item<P, D>> {
+        let ws = self.ws;
+        let documents = ws.documents().into_iter().map(|d| Item::Document(d.clone()));
+        documents.chain(ws.palettes().into_iter().map(|p| Item::Palette(p.clone()))).collect()
+    }
+
+    fn current_item(&self) -> Option<Item<P, D>> {
+        let document = self.ws.active_document.clone().map(Item::Document);
+        if self.tr.documents_focused {
+            return document;
+        }
+        self.tr.focused.clone().map(Item::Palette).or(document)
+    }
+
+    /// Gives `item` the focus: makes it the visible tab, or opens its fly-out.
+    fn focus(&mut self, item: Item<P, D>) {
+        match &item {
+            Item::Document(_) => {
+                self.tr.documents_focused = true;
+                self.tr.focused = None;
+            }
+            Item::Palette(p) => {
+                self.tr.documents_focused = false;
+                self.tr.focused = Some(p.clone());
+                if let Some(Location::AutoHidden { .. }) = self.ws.find(p) {
+                    self.tr.flyout = Some(p.clone());
+                    return;
+                }
+            }
+        }
+        self.actions.push(Action::Focus(item));
+    }
+
+    /// The list of the Ctrl+Tab switcher while it is open.
+    fn switcher(&mut self, ctx: &Context, behavior: &mut impl Behavior<P, D>) {
+        let Some(sw) = self.tr.switcher.clone() else {
+            return;
+        };
+        let mut picked = None;
+        Area::new(self.id.with("switcher"))
+            .order(Order::Tooltip)
+            .fixed_pos(self.dock_rect.center())
+            .pivot(Align2::CENTER_CENTER)
+            .show(ctx, |ui| {
+                Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(220.0);
+                    let mut heading = None;
+                    for (i, item) in sw.items.iter().enumerate() {
+                        let (kind, title) = match item {
+                            Item::Document(d) => ("Documents", behavior.document_title(d)),
+                            Item::Palette(p) => ("Palettes", behavior.title(p)),
+                        };
+                        if heading != Some(kind) {
+                            if heading.is_some() {
+                                ui.separator();
+                            }
+                            ui.weak(kind);
+                            heading = Some(kind);
+                        }
+                        if ui.selectable_label(i == sw.selected, title).clicked() {
+                            picked = Some(item.clone());
+                        }
+                    }
+                });
+            });
+        if let Some(item) = picked {
+            self.tr.switcher = None;
+            self.focus(item);
+        }
+    }
+}
+
+/// `index` moved by `step`, wrapping around at `len`.
+fn cycle(index: usize, step: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (index as isize + step).rem_euclid(len as isize) as usize
 }
 
 fn opposite(side: Side) -> Side {
@@ -957,6 +1483,13 @@ fn opposite(side: Side) -> Side {
         Side::Right => Side::Left,
         Side::Top => Side::Bottom,
         Side::Bottom => Side::Top,
+    }
+}
+
+fn window_mut<P, D>(ws: &mut Workspace<P, D>, win: Win) -> Option<(&mut [f32; 2], &mut [f32; 2])> {
+    match win {
+        Win::Palettes(i) => ws.floating.get_mut(i).map(|w| (&mut w.pos, &mut w.size)),
+        Win::Documents(i) => ws.floating_documents.get_mut(i).map(|w| (&mut w.pos, &mut w.size)),
     }
 }
 
@@ -981,16 +1514,21 @@ fn apply<P: Clone + PartialEq, D: Clone + PartialEq>(ws: &mut Workspace<P, D>, a
             Action::Resize { documents: true, split, index, delta, min } => {
                 ws.resize_documents(&split, index, delta, min);
             }
-            Action::MoveWindow(i, delta) => {
-                if let Some(w) = ws.floating.get_mut(i) {
-                    w.pos[0] += delta.x;
-                    w.pos[1] += delta.y;
+            Action::MoveWindow(win, delta) => {
+                if let Some((pos, _)) = window_mut(ws, win) {
+                    pos[0] += delta.x;
+                    pos[1] += delta.y;
                 }
             }
-            Action::ResizeWindow(i, delta) => {
-                if let Some(w) = ws.floating.get_mut(i) {
-                    w.size[0] = (w.size[0] + delta.x).max(120.0);
-                    w.size[1] = (w.size[1] + delta.y).max(80.0);
+            Action::PlaceWindow(win, at) => {
+                if let Some((pos, _)) = window_mut(ws, win) {
+                    *pos = [at.x, at.y];
+                }
+            }
+            Action::ResizeWindow(win, delta) => {
+                if let Some((_, size)) = window_mut(ws, win) {
+                    size[0] = (size[0] + delta.x).max(120.0);
+                    size[1] = (size[1] + delta.y).max(80.0);
                 }
             }
             Action::HiddenSize { side, group, size } => {
@@ -1004,7 +1542,35 @@ fn apply<P: Clone + PartialEq, D: Clone + PartialEq>(ws: &mut Workspace<P, D>, a
             Action::CloseDocument(d) => {
                 ws.close_document(&d);
             }
+            Action::ToggleMaximize(what) => {
+                if ws.maximized.take().is_none() {
+                    ws.maximize(what);
+                }
+            }
+            Action::Focus(Item::Palette(p)) => {
+                ws.activate(&p);
+                // A palette outside the maximized part has to become visible.
+                let docked = match ws.find(&p) {
+                    Some(Location::Docked { path, .. }) => Some(path),
+                    _ => None,
+                };
+                if docked.is_some() && ws.maximized.is_some() && ws.maximized_path() != docked {
+                    ws.maximized = None;
+                }
+            }
+            Action::Focus(Item::Document(d)) => {
+                ws.activate_document(&d);
+                if matches!(ws.maximized, Some(Maximized::Group(_)))
+                    && matches!(ws.find_document(&d), Some(Location::Docked { .. }))
+                {
+                    ws.maximized = None;
+                }
+            }
             Action::Drop { what, hit, pos, size } => {
+                // A drop onto a target shows the whole layout again, with the result.
+                if hit.is_some() {
+                    ws.maximized = None;
+                }
                 // A new floating window starts at a handy size, not at the size of a wide group.
                 let size = [size.x.clamp(160.0, 420.0), size.y.clamp(120.0, 320.0)];
                 let pos = [pos.x - 30.0, pos.y - 12.0];
@@ -1024,10 +1590,41 @@ fn apply<P: Clone + PartialEq, D: Clone + PartialEq>(ws: &mut Workspace<P, D>, a
                     (Dragged::Document(d), Some(Hit::Document(target))) => {
                         ws.move_document(d, target);
                     }
-                    // A floating window dropped nowhere stays where it was moved to; a document
-                    // dropped outside the document area stays where it was.
+                    (Dragged::Document(d), None) => {
+                        ws.float_document(d, pos, size);
+                    }
+                    (Dragged::DocWindow(i), Some(Hit::Document(target))) => {
+                        ws.move_document_window(i, target);
+                    }
+                    // A floating window dropped nowhere stays where it was moved to.
                     _ => {}
                 }
+            }
+        }
+    }
+}
+
+fn draw_drag_label(painter: &Painter, s: &Style, text: &str, pos: Pos2) {
+    let galley = painter.layout_no_wrap(text.to_owned(), s.font.clone(), s.text_active);
+    let label = Rect::from_min_size(pos + vec2(14.0, 14.0), galley.size() + vec2(12.0, 6.0));
+    painter.rect_filled(label, 3, s.compass_fill);
+    painter.rect_stroke(label, 3, Stroke::new(1.0, s.border), StrokeKind::Inside);
+    painter.galley(label.min + vec2(6.0, 3.0), galley, s.text_active);
+}
+
+fn paint_compass(painter: &Painter, s: &Style, paints: &[Paint], offset: Vec2) {
+    for paint in paints {
+        match *paint {
+            Paint::Preview(rect) => {
+                let rect = rect.translate(offset);
+                painter.rect_filled(rect, 2, s.preview_fill);
+                painter.rect_stroke(rect, 2, Stroke::new(1.0, s.accent), StrokeKind::Inside);
+            }
+            Paint::Marker(x, bar) => {
+                painter.vline(x + offset.x, bar.translate(offset).y_range(), Stroke::new(2.0, s.accent));
+            }
+            Paint::Button { rect, side, edge, hovered } => {
+                draw_compass_button(painter, s, rect.translate(offset), side, edge, hovered);
             }
         }
     }
@@ -1038,6 +1635,14 @@ fn draw_x(painter: &Painter, rect: Rect, color: Color32) {
     let stroke = Stroke::new(1.3, color);
     painter.line_segment([r.left_top(), r.right_bottom()], stroke);
     painter.line_segment([r.right_top(), r.left_bottom()], stroke);
+}
+
+/// A small arrow pointing down: the overflow menu of a tab bar.
+fn draw_chevron(painter: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.3, color);
+    painter.line_segment([c + vec2(-3.5, -1.5), c + vec2(0.0, 2.0)], stroke);
+    painter.line_segment([c + vec2(0.0, 2.0), c + vec2(3.5, -1.5)], stroke);
 }
 
 /// A pin pointing down (docked) or sideways (auto-hidden), as in Visual Studio.

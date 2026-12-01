@@ -4,6 +4,10 @@
 //!   split the document area.
 //! - Drag palette tabs or tab bars to see the drop compass, use the pin to auto-hide a group,
 //!   and the Window menu to bring closed palettes back.
+//! - Tabs or documents dropped outside a target become floating windows, by default native
+//!   windows that can leave the main window (Window → Floating windows as native windows).
+//! - Double-click a tab bar to maximize the group or the document area; Ctrl+Tab switches
+//!   between documents and palettes.
 //! - The layout and the documents are saved on exit and restored on the next start
 //!   (eframe's `persistence`); Window → Reset layout goes back to the default.
 //!
@@ -11,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use egui_palettes::{Behavior, DocTarget, DropTarget, Node, Side, Workspace, WorkspaceView};
+use egui_palettes::{Behavior, DocTarget, DropTarget, Location, Node, Side, Workspace, WorkspaceView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum Palette {
@@ -182,6 +186,8 @@ impl Behavior<Palette, Doc> for Contents {
 struct Demo {
     workspace: Workspace<Palette, Doc>,
     contents: Contents,
+    /// Floating windows as windows of the operating system.
+    native_windows: bool,
 }
 
 impl Demo {
@@ -205,9 +211,9 @@ impl Demo {
             contents.texts = saved.texts;
             contents.next_doc = saved.next_doc;
             contents.log.push("Restored the layout of the last run".to_owned());
-            return Self { workspace, contents };
+            return Self { workspace, contents, native_windows: true };
         }
-        let mut demo = Self { workspace: default_layout(), contents };
+        let mut demo = Self { workspace: default_layout(), contents, native_windows: true };
         demo.new_document();
         demo.new_document();
         demo
@@ -239,7 +245,7 @@ impl eframe::App for Demo {
                     }
                     if ui.add_enabled(active.is_some(), egui::Button::new("Split right")).clicked()
                         && let Some(doc) = active
-                        && let Some((path, _)) = self.workspace.find_document(&doc)
+                        && let Some(Location::Docked { path, .. }) = self.workspace.find_document(&doc)
                     {
                         let copy = self.contents.new_document();
                         self.contents.texts.insert(copy, self.contents.texts[&doc].clone());
@@ -254,6 +260,7 @@ impl eframe::App for Demo {
                         }
                     }
                     ui.separator();
+                    ui.checkbox(&mut self.native_windows, "Floating windows as native windows");
                     if ui.button("Reset layout").clicked() {
                         let docs: Vec<Doc> = self.workspace.documents().into_iter().copied().collect();
                         self.workspace = default_layout();
@@ -266,7 +273,7 @@ impl eframe::App for Demo {
             });
         });
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            WorkspaceView::new(&mut self.workspace).show(ui, &mut self.contents);
+            WorkspaceView::new(&mut self.workspace).native_windows(self.native_windows).show(ui, &mut self.contents);
         });
     }
 

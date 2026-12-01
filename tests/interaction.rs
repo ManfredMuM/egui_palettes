@@ -2,7 +2,8 @@
 
 use egui::{Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
-use egui_palettes::{Behavior, Location, Node, Side, Workspace, WorkspaceView};
+use egui_kittest::kittest::Queryable;
+use egui_palettes::{Behavior, Location, Maximized, Node, Side, Workspace, WorkspaceView};
 
 struct Contents;
 
@@ -206,15 +207,115 @@ fn document_tab_onto_compass_side_splits_the_document_area() {
 }
 
 #[test]
-fn document_dropped_outside_the_document_area_stays() {
+fn document_dropped_outside_the_document_area_floats_and_comes_back() {
     let mut harness = doc_harness();
     let rect = harness.state().rect;
     let from = pos2(rect.left() + 204.0 + 20.0, rect.top() + 12.0);
     // Onto the left palette group: not a target for documents.
     drag_doc(&mut harness, from, pos2(rect.left() + 100.0, rect.center().y));
     let ws = &harness.state().workspace;
-    assert_eq!(ws.documents, Node::Tabs(egui_palettes::TabGroup { tabs: vec![1, 2], active: 0 }));
+    assert_eq!(ws.documents, Node::tabs(vec![2]));
+    assert_eq!(ws.find_document(&1), Some(Location::Floating { window: 0, index: 0 }));
+    assert_eq!(ws.active_document, Some(1));
     assert!(ws.floating.is_empty());
+
+    // Its tab bar drags the window; dropped on the document group's tab bar, it docks again.
+    let window = ws.floating_documents[0].pos;
+    let from = pos2(window[0] + 120.0, window[1] + 12.0);
+    let area = Rect::from_min_max(pos2(rect.left() + 204.0, rect.top()), pos2(rect.left() + 604.0, rect.bottom()));
+    drag_doc(&mut harness, from, pos2(area.left() + 200.0, area.top() + 12.0));
+    let ws = &harness.state().workspace;
+    assert!(ws.floating_documents.is_empty(), "{ws:?}");
+    assert_eq!(ws.documents, Node::Tabs(egui_palettes::TabGroup { tabs: vec![2, 1], active: 1 }));
+}
+
+#[test]
+fn double_click_maximizes_and_restores() {
+    let mut harness = doc_harness();
+    let rect = harness.state().rect;
+    // Empty part of the left group's tab bar.
+    let bar = pos2(rect.left() + 120.0, rect.top() + 12.0);
+    double_click(&mut harness, bar);
+    let ws = &harness.state().workspace;
+    assert_eq!(ws.maximized, Some(Maximized::Group("left")));
+    // The group now fills the workspace: its tab bar reaches the right edge.
+    let wide = pos2(rect.right() - 100.0, rect.top() + 12.0);
+    double_click(&mut harness, wide);
+    assert_eq!(harness.state().workspace.maximized, None);
+
+    // A document tab maximizes the document area.
+    double_click(&mut harness, pos2(rect.left() + 204.0 + 20.0, rect.top() + 12.0));
+    assert_eq!(harness.state().workspace.maximized, Some(Maximized::Documents));
+}
+
+fn double_click(harness: &mut Harness<'_, DocState>, at: Pos2) {
+    harness.hover_at(at);
+    harness.run();
+    // The harness advances the time by more than egui's double-click delay per frame; wait
+    // long enough that the clicks before don't count.
+    harness.ctx.options_mut(|o| o.input_options.max_double_click_delay = 1.0);
+    for _ in 0..10 {
+        harness.step();
+    }
+    for _ in 0..2 {
+        harness.drag_at(at);
+        harness.drop_at(at);
+    }
+    harness.run();
+}
+
+#[test]
+fn overflow_menu_lists_hidden_tabs() {
+    let workspace = Workspace::new(Node::row(vec![
+        (0.15, Node::tabs(vec!["first", "second", "third", "fourth"])),
+        (0.85, Node::Document),
+    ]));
+    let mut harness = Harness::builder().with_size(vec2(800.0, 600.0)).build_ui_state(
+        |ui, state: &mut State| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                state.rect = ui.available_rect_before_wrap();
+                WorkspaceView::new(&mut state.workspace).show(ui, &mut Contents);
+            });
+        },
+        State { workspace, rect: Rect::NOTHING },
+    );
+    harness.run();
+    assert!(harness.query_by_label("fourth").is_none());
+    let rect = harness.state().rect;
+    let width = (0.15 * (rect.width() - 4.0)).round();
+    // The overflow button sits left of the pin.
+    let button = pos2(rect.left() + width - 24.0 - 12.0, rect.top() + 12.0);
+    harness.hover_at(button);
+    harness.run();
+    harness.drag_at(button);
+    harness.drop_at(button);
+    harness.run();
+    harness.get_by_label("fourth").click();
+    harness.run();
+    harness.run();
+    let ws = &harness.state().workspace;
+    assert_eq!(ws.find(&"fourth"), Some(Location::Docked { path: vec![0], index: 3 }));
+    let Some(Node::Tabs(group)) = ws.node(&[0]) else { panic!("{ws:?}") };
+    assert_eq!(group.active, 3);
+}
+
+#[test]
+fn ctrl_tab_switches_between_documents_and_palettes() {
+    let mut harness = doc_harness();
+    harness.state_mut().workspace.activate_document(&1);
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Tab);
+    harness.run();
+    harness.run();
+    assert_eq!(harness.state().workspace.active_document, Some(2));
+    // Backwards from the first document wraps around to the last palette.
+    harness.state_mut().workspace.activate_document(&1);
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab);
+    harness.run();
+    harness.run();
+    let ws = &harness.state().workspace;
+    assert_eq!(ws.active_document, Some(1));
 }
 
 #[test]

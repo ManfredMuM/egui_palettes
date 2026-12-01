@@ -13,17 +13,27 @@ Visual Studio style tool windows ("palettes") and document tabs for
   document area, or into each other as tabs. The document area stays in the middle.
 - **Document tabs.** Documents (editors, 3D views, models, …) open as tabs in the document
   area. Drag a document tab onto the compass of a document group to split the area and see
-  documents side by side. Documents never leave the document area, and palettes never enter it.
+  documents side by side. Palettes never enter the document area, and documents only leave
+  it as floating windows.
 - **Drop compass.** Dragging a tab or a tab bar shows a compass on the group under the
   pointer, plus four buttons for the edges of the whole workspace. A preview shows where it
   will land. Dropping onto a tab bar inserts the tab at that position.
-- **Floating windows.** Drop a palette anywhere else and it floats. Drag its tab bar to move
-  it, or drop it onto a compass to dock it again. Resize it at the corner.
+- **Floating windows.** Drop a palette or a document anywhere else and it floats. Drag its
+  tab bar to move it, or drop it onto a compass to dock it again. Resize it at the corner.
+  With `WorkspaceView::native_windows(true)` floating windows are windows of the operating
+  system that can leave the application's window, e.g. for a second screen (needs an egui
+  backend with multiple viewports, such as eframe on the desktop).
 - **Auto-hide.** The pin collapses a group into a side bar. Hovering a label opens the
   palette as a fly-out, and its pin docks the group back.
+- **Maximize.** Double-clicking a tab bar lets the group, or the document area, fill the
+  workspace; double-clicking again restores the layout.
+- **Overflow menu.** Tabs that don't fit into a narrow tab bar are listed in a menu at its
+  end; the visible tab always shows.
+- **Keyboard.** Ctrl+Tab and Ctrl+Shift+Tab open a switcher between documents and palettes;
+  releasing Ctrl activates the selected one.
 - **Plain data.** The layout is a `Workspace<P, D>` value that you build in code and change
-  from your application (`dock`, `float`, `auto_hide`, `remove`, `open_document`,
-  `close_document`, `move_document`, …). With the `serde` feature you can save and restore
+  from your application (`dock`, `float`, `auto_hide`, `maximize`, `remove`, `open_document`,
+  `close_document`, `move_document`, `float_document`, …). With the `serde` feature you can save and restore
   it. `P` identifies your palettes and `D` your documents, typically an `enum`, a path or an
   id.
 
@@ -97,7 +107,8 @@ Only the ids of documents are saved; the application loads their contents again.
 layouts do not know palettes that were added later. Either store a layout version and fall
 back to the default layout when it changes (as the demo does), or dock new palettes after
 loading. `WorkspaceView` moves floating windows back onto the screen if a layout comes
-from a larger screen (`Workspace::keep_windows_visible`).
+from a larger screen (`Workspace::keep_windows_visible`); with native windows, which may lie
+outside the application's window, call it yourself if needed.
 
 Try it out. The demo restores its layout and documents on the next start:
 
@@ -114,12 +125,9 @@ auto-hide side bars, a drop compass and a small, serializable model. Pick it if 
 
 ## Status and roadmap
 
-Early, version 0.1. Planned:
-
-- floating windows as native OS windows (egui multi-viewport), also for documents
-- overflow menu for tab bars that are too narrow
-- keyboard navigation between palettes (Ctrl+Tab)
-- maximizing a group
+Early, before 1.0: minor versions may change the API. Native windows have no owner window
+(egui offers none), so they don't stay above the application's window when it is activated,
+and they can't be docked by moving them with the window manager, only by their tab bar.
 
 ## Development
 

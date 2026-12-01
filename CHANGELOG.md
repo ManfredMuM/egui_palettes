@@ -6,6 +6,27 @@ All notable changes to this crate are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Floating document windows: a document dropped outside a document group floats; its tab bar
+  moves it and drops it onto a document group again. `Workspace::floating_documents`,
+  `float_document`, `move_document_window`.
+- `WorkspaceView::native_windows`: floating windows as native windows of the operating
+  system (egui viewports), where the backend supports it.
+- Maximizing: double-clicking a tab bar lets the group or the document area fill the
+  workspace. `Workspace::maximized`, `maximize`, `maximized_path`, `Maximized`.
+- Overflow menu for tab bars that are too narrow; the visible tab always shows.
+- Ctrl+Tab / Ctrl+Shift+Tab switcher between documents and palettes;
+  `WorkspaceView::keyboard` turns it off.
+
+### Changed
+
+- `DocTarget::Into` takes a `group: GroupRef` instead of a `path`.
+- `Workspace::find_document` returns a `Location` (docked or floating).
+- `Workspace::document_group` takes a `GroupRef`.
+- A document dropped outside the document groups floats instead of staying where it was.
+- Layouts saved by 0.1 still load (the new fields default to empty).
+
 ## [0.1.0] - 2026-12-01
 
 First release.

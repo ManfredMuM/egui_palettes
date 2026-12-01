@@ -6,7 +6,10 @@
 //! - the document area holds the documents as tabs; dragging a document onto the compass of a
 //!   document group splits the area, so documents can be seen side by side;
 //! - dragging a tab or a tab bar shows a drop compass with a preview of where it will land;
-//!   a palette dropped anywhere else becomes a floating window;
+//!   a palette or document dropped anywhere else becomes a floating window, optionally a
+//!   native window of the operating system ([`WorkspaceView::native_windows`]);
+//! - double-clicking a tab bar maximizes the group or the document area; tabs that don't fit
+//!   are listed in an overflow menu; Ctrl+Tab switches between documents and palettes;
 //! - the pin button collapses a group into an auto-hide side bar; hovering its label opens it
 //!   as a fly-out over the workspace;
 //! - the layout is a plain data structure ([`Workspace`]) that can be built in code, changed
@@ -62,8 +65,8 @@ mod style;
 mod ui;
 
 pub use model::{
-    AutoHide, Axis, DocTarget, DropTarget, EDGE_SHARE, FloatingWindow, GroupRef, HiddenGroup, Location, Node, Path,
-    Side, Split, TabGroup, Workspace,
+    AutoHide, Axis, DocTarget, DropTarget, EDGE_SHARE, FloatingWindow, GroupRef, HiddenGroup, Location, Maximized,
+    Node, Path, Side, Split, TabGroup, Workspace,
 };
 pub use style::Style;
 pub use ui::{Behavior, WorkspaceView};
