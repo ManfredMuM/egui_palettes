@@ -402,6 +402,8 @@ where
         let ws = self.ws;
         let (mut leaves, mut separators) = (Vec::new(), Vec::new());
         geometry::layout(&ws.root, self.dock_rect, self.style.gap, &mut Vec::new(), &mut leaves, &mut separators);
+        // The groups cover everything else, so this only shows in the gaps between them.
+        ui.painter().rect_filled(self.dock_rect, 0, self.style.separator_fill);
         for leaf in leaves {
             match leaf.kind {
                 LeafKind::Document => {

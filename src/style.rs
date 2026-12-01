@@ -25,6 +25,8 @@ pub struct Style {
     /// Font of tab titles.
     pub font: FontId,
 
+    /// Colour of the separators between docked parts.
+    pub separator_fill: Color32,
     /// Background of tab bars and side bars.
     pub bar_fill: Color32,
     /// Background behind palette contents.
@@ -66,6 +68,7 @@ impl Style {
             min_size: 40.0,
             body_margin: 4.0,
             font: egui::TextStyle::Body.resolve(style),
+            separator_fill: v.widgets.noninteractive.bg_stroke.color,
             bar_fill: v.extreme_bg_color,
             body_fill: v.panel_fill,
             tab_active_fill: v.widgets.inactive.weak_bg_fill,
