@@ -6,6 +6,12 @@ All notable changes to this crate are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Palette icons: `Behavior::has_icon` and `Behavior::paint_icon` paint an icon before the
+  title in the tab, the side bar and the fly-out. Both have defaults, so existing
+  implementations keep working.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

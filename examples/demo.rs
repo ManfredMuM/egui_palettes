@@ -149,6 +149,61 @@ impl Behavior<Palette, Doc> for Contents {
         }
     }
 
+    fn has_icon(&mut self, _palette: &Palette) -> bool {
+        true
+    }
+
+    /// Simple vector icons from egui's shapes; an application would draw its own icon set or
+    /// a texture here.
+    fn paint_icon(&mut self, painter: &egui::Painter, rect: egui::Rect, color: egui::Color32, palette: &Palette) {
+        let r = rect.shrink(rect.width() * 0.1);
+        let stroke = egui::Stroke::new(1.4, color);
+        let (c, w) = (r.center(), r.width());
+        match palette {
+            Palette::Explorer => {
+                // A folder.
+                let tab = egui::Rect::from_min_size(r.min, egui::vec2(w * 0.45, w * 0.2));
+                painter.rect_stroke(tab, 1, stroke, egui::StrokeKind::Inside);
+                painter.rect_stroke(r.with_min_y(tab.bottom()), 1, stroke, egui::StrokeKind::Inside);
+            }
+            Palette::Layers => {
+                // Three stacked sheets.
+                for k in 0..3 {
+                    let y = r.top() + w * (0.2 + 0.3 * k as f32);
+                    painter.line_segment([egui::pos2(r.left(), y), egui::pos2(r.right(), y)], stroke);
+                }
+            }
+            Palette::Search => {
+                // A magnifier.
+                let lens = c - egui::vec2(w * 0.12, w * 0.12);
+                painter.circle_stroke(lens, w * 0.3, stroke);
+                painter.line_segment([lens + egui::vec2(w * 0.21, w * 0.21), r.max], stroke);
+            }
+            Palette::Properties => {
+                // A list of key-value rows.
+                for k in 0..3 {
+                    let y = r.top() + w * (0.2 + 0.3 * k as f32);
+                    painter.circle_filled(egui::pos2(r.left() + w * 0.08, y), w * 0.08, color);
+                    painter.line_segment([egui::pos2(r.left() + w * 0.3, y), egui::pos2(r.right(), y)], stroke);
+                }
+            }
+            Palette::Output => {
+                // A terminal prompt.
+                painter.rect_stroke(r, 2, stroke, egui::StrokeKind::Inside);
+                let p = |x: f32, y: f32| egui::pos2(r.left() + w * x, r.top() + w * y);
+                painter.line_segment([p(0.2, 0.3), p(0.4, 0.5)], stroke);
+                painter.line_segment([p(0.4, 0.5), p(0.2, 0.7)], stroke);
+            }
+            Palette::Problems => {
+                // A warning sign.
+                let top = egui::pos2(c.x, r.top());
+                let corners = vec![top, r.right_bottom(), r.left_bottom()];
+                painter.add(egui::Shape::closed_line(corners, stroke));
+                painter.line_segment([c, c + egui::vec2(0.0, w * 0.15)], stroke);
+            }
+        }
+    }
+
     fn on_close(&mut self, palette: &Palette) -> bool {
         self.log.push(format!("Closed {}", palette.title()));
         true

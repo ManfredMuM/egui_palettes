@@ -32,6 +32,17 @@ pub trait Behavior<P, D = ()> {
     /// Contents of the palette.
     fn ui(&mut self, ui: &mut Ui, palette: &P);
 
+    /// Whether the palette's tab shows an icon before its title, painted by
+    /// [`Self::paint_icon`].
+    fn has_icon(&mut self, _palette: &P) -> bool {
+        false
+    }
+
+    /// Paints the palette's icon into `rect`, a square as high as the tab font, in `color` (the
+    /// colour of the title next to it). Called only for palettes with [`Self::has_icon`]; use
+    /// the painter for vector icons or `painter.image` for textures.
+    fn paint_icon(&mut self, _painter: &Painter, _rect: Rect, _color: Color32, _palette: &P) {}
+
     /// Whether the palette has a close button.
     fn closable(&mut self, _palette: &P) -> bool {
         true
@@ -195,6 +206,8 @@ trait Items<T> {
     /// Whether the contents get a margin.
     fn padded(&self) -> bool;
     fn title(&mut self, item: &T) -> String;
+    fn has_icon(&mut self, item: &T) -> bool;
+    fn paint_icon(&mut self, painter: &Painter, rect: Rect, color: Color32, item: &T);
     fn closable(&mut self, item: &T) -> bool;
     fn on_close(&mut self, item: &T) -> bool;
     fn scroll(&mut self, item: &T) -> bool;
@@ -212,6 +225,12 @@ impl<P, D, B: Behavior<P, D>> Items<P> for Palettes<'_, B, D> {
     }
     fn title(&mut self, item: &P) -> String {
         self.0.title(item)
+    }
+    fn has_icon(&mut self, item: &P) -> bool {
+        self.0.has_icon(item)
+    }
+    fn paint_icon(&mut self, painter: &Painter, rect: Rect, color: Color32, item: &P) {
+        self.0.paint_icon(painter, rect, color, item);
     }
     fn closable(&mut self, item: &P) -> bool {
         self.0.closable(item)
@@ -239,6 +258,10 @@ impl<P, D, B: Behavior<P, D>> Items<D> for Documents<'_, B, P> {
     fn title(&mut self, item: &D) -> String {
         self.0.document_title(item)
     }
+    fn has_icon(&mut self, _item: &D) -> bool {
+        false
+    }
+    fn paint_icon(&mut self, _painter: &Painter, _rect: Rect, _color: Color32, _item: &D) {}
     fn closable(&mut self, item: &D) -> bool {
         self.0.document_closable(item)
     }
@@ -479,7 +502,8 @@ where
                 for p in &group.tabs {
                     let open = self.tr.flyout.as_ref() == Some(p);
                     let galley = painter.layout_no_wrap(behavior.title(p), s.font.clone(), s.text_active);
-                    let len = galley.size().x + 2.0 * s.tab_padding;
+                    let icon = behavior.has_icon(p);
+                    let len = galley.size().x + 2.0 * s.tab_padding + if icon { icon_room(s) } else { 0.0 };
                     let item = if vertical {
                         Rect::from_min_size(pos2(bar.left(), at), vec2(t, len))
                     } else {
@@ -499,11 +523,27 @@ where
                     );
                     painter.rect_filled(strip, 0, if open { s.accent } else { s.border });
                     let color = if open { s.text_active } else { s.text };
+                    // The icon stays upright; on vertical bars it sits above the turned title.
+                    let shift = if icon { icon_room(s) } else { 0.0 };
                     if vertical {
-                        let pos = pos2(item.center().x + galley.size().y / 2.0, item.top() + s.tab_padding);
+                        if icon {
+                            let r = Rect::from_center_size(
+                                pos2(item.center().x, item.top() + s.tab_padding + s.font.size / 2.0),
+                                Vec2::splat(s.font.size),
+                            );
+                            behavior.paint_icon(&painter, r, color, p);
+                        }
+                        let pos = pos2(item.center().x + galley.size().y / 2.0, item.top() + s.tab_padding + shift);
                         painter.add(TextShape::new(pos, galley, color).with_angle(std::f32::consts::FRAC_PI_2));
                     } else {
-                        let pos = pos2(item.left() + s.tab_padding, item.center().y - galley.size().y / 2.0);
+                        if icon {
+                            let r = Rect::from_min_size(
+                                pos2(item.left() + s.tab_padding, item.center().y - s.font.size / 2.0),
+                                Vec2::splat(s.font.size),
+                            );
+                            behavior.paint_icon(&painter, r, color, p);
+                        }
+                        let pos = pos2(item.left() + s.tab_padding + shift, item.center().y - galley.size().y / 2.0);
                         painter.galley(pos, galley, color);
                     }
                     self.hidden_items.push(item);
@@ -786,16 +826,16 @@ where
             };
             let galley = painter.layout_no_wrap(title.clone(), s.font.clone(), color);
             let close_width = if closable { s.button_size + 4.0 } else { 0.0 };
-            let width = galley.size().x + 2.0 * s.tab_padding + close_width;
+            let icon = items.has_icon(item);
+            let icon_width = if icon { icon_room(s) } else { 0.0 };
+            let width = galley.size().x + 2.0 * s.tab_padding + close_width + icon_width;
             titles.push(title);
-            tabs.push((closable, color, galley, width));
+            tabs.push(TabLayout { closable, icon, color, galley, width });
         }
         let button = s.tab_height;
         let pin_shown = pin && bar.width() > button;
         let mut room = bar.width() - if pin_shown { button } else { 0.0 };
-        let length = |tabs: &[(bool, Color32, std::sync::Arc<egui::Galley>, f32)]| {
-            tabs.iter().map(|t| t.3 + 1.0).sum::<f32>() - 1.0
-        };
+        let length = |tabs: &[TabLayout]| tabs.iter().map(|t| t.width + 1.0).sum::<f32>() - 1.0;
         let overflow = tabs.len() > 1 && length(&tabs) > room;
         if overflow {
             room = (room - button).max(0.0);
@@ -809,7 +849,7 @@ where
 
         let mut x = bar.left();
         let mut cut = false;
-        for (i, (item, (closable, color, galley, width))) in group.tabs.iter().zip(tabs).enumerate() {
+        for (i, (item, TabLayout { closable, icon, color, galley, width })) in group.tabs.iter().zip(tabs).enumerate() {
             // Tabs out of view get empty rectangles at the ends, so that drop positions count
             // them.
             if i < first {
@@ -846,7 +886,13 @@ where
                 Color32::TRANSPARENT
             };
             tab_painter.rect_filled(tab, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill);
-            tab_painter.galley(pos2(tab.left() + s.tab_padding, tab.center().y - galley.size().y / 2.0), galley, color);
+            let mut text_x = tab.left() + s.tab_padding;
+            if icon {
+                let r = Rect::from_min_size(pos2(text_x, tab.center().y - s.font.size / 2.0), Vec2::splat(s.font.size));
+                items.paint_icon(&tab_painter, r, color, item);
+                text_x += icon_room(s);
+            }
+            tab_painter.galley(pos2(text_x, tab.center().y - galley.size().y / 2.0), galley, color);
             if closable {
                 let close = Rect::from_center_size(
                     pos2(tab.right() - s.tab_padding / 2.0 - s.button_size / 2.0, tab.center().y),
@@ -1176,8 +1222,15 @@ where
                 let bar = Rect::from_min_size(rect.min, vec2(rect.width(), s.tab_height));
                 painter.rect_filled(bar, 0, s.accent);
                 let title = behavior.title(&palette);
+                let mut text_x = bar.left() + s.tab_padding;
+                if behavior.has_icon(&palette) {
+                    let r =
+                        Rect::from_min_size(pos2(text_x, bar.center().y - s.font.size / 2.0), Vec2::splat(s.font.size));
+                    behavior.paint_icon(&painter, r, s.text_on_accent, &palette);
+                    text_x += icon_room(s);
+                }
                 painter.text(
-                    pos2(bar.left() + s.tab_padding, bar.center().y),
+                    pos2(text_x, bar.center().y),
                     Align2::LEFT_CENTER,
                     title,
                     s.font.clone(),
@@ -1628,6 +1681,20 @@ fn paint_compass(painter: &Painter, s: &Style, paints: &[Paint], offset: Vec2) {
             }
         }
     }
+}
+
+/// A measured tab of a tab bar.
+struct TabLayout {
+    closable: bool,
+    icon: bool,
+    color: Color32,
+    galley: std::sync::Arc<egui::Galley>,
+    width: f32,
+}
+
+/// Room an icon takes before a title: a square as high as the font and a gap.
+fn icon_room(s: &Style) -> f32 {
+    s.font.size + 0.4 * s.tab_padding
 }
 
 fn draw_x(painter: &Painter, rect: Rect, color: Color32) {

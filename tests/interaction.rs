@@ -329,3 +329,64 @@ fn palette_dropped_beside_the_document_area() {
     assert_eq!(ws.find(&"left"), Some(Location::Docked { path: vec![0, 1], index: 0 }));
     assert_eq!(ws.documents(), vec![&1, &2]);
 }
+
+/// Palettes with an icon: `beta` has one, `alpha` not.
+struct Iconed {
+    painted: Vec<(&'static str, Rect)>,
+}
+
+impl Behavior<&'static str> for Iconed {
+    fn title(&mut self, palette: &&'static str) -> String {
+        palette.to_string()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, palette: &&'static str) {
+        ui.label(format!("contents of {palette}"));
+    }
+
+    fn has_icon(&mut self, palette: &&'static str) -> bool {
+        *palette == "beta"
+    }
+
+    fn paint_icon(&mut self, painter: &egui::Painter, rect: Rect, color: egui::Color32, palette: &&'static str) {
+        painter.circle_filled(rect.center(), rect.width() / 2.0, color);
+        self.painted.push((palette, rect));
+    }
+}
+
+#[test]
+fn icons_are_painted_before_the_title() {
+    struct IconState {
+        workspace: Workspace<&'static str>,
+        behavior: Iconed,
+        rect: Rect,
+    }
+    let workspace = Workspace::new(Node::row(vec![(0.5, Node::tabs(vec!["alpha", "beta"])), (0.5, Node::Document)]));
+    let mut harness = Harness::builder().with_size(vec2(800.0, 600.0)).build_ui_state(
+        |ui, state: &mut IconState| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                state.rect = ui.available_rect_before_wrap();
+                state.behavior.painted.clear();
+                WorkspaceView::new(&mut state.workspace).show(ui, &mut state.behavior);
+            });
+        },
+        IconState { workspace, behavior: Iconed { painted: Vec::new() }, rect: Rect::NOTHING },
+    );
+    harness.run();
+    let state = harness.state();
+    assert_eq!(state.behavior.painted.len(), 1);
+    let (palette, icon) = state.behavior.painted[0];
+    assert_eq!(palette, "beta");
+    // A square in the tab bar, right of the first tab.
+    assert!((icon.width() - icon.height()).abs() < 0.01 && icon.width() > 8.0);
+    assert!(icon.top() >= state.rect.top() && icon.bottom() <= state.rect.top() + 30.0);
+    assert!(icon.left() > state.rect.left() + 40.0);
+
+    // Pinned to a side bar, the icon is painted there as well.
+    let rect = state.rect;
+    harness.state_mut().workspace.auto_hide(&"beta", Side::Left, 200.0);
+    harness.run();
+    let state = harness.state();
+    assert_eq!(state.behavior.painted.len(), 1);
+    assert!(state.behavior.painted[0].1.right() < rect.left() + 40.0);
+}

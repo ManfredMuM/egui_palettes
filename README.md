@@ -29,6 +29,9 @@ Visual Studio style tool windows ("palettes") and document tabs for
   workspace; double-clicking again restores the layout.
 - **Overflow menu.** Tabs that don't fit into a narrow tab bar are listed in a menu at its
   end; the visible tab always shows.
+- **Icons.** `Behavior::has_icon` and `Behavior::paint_icon` put an icon before a palette's
+  title, in its tab, in the side bar and in the fly-out. You paint it with egui's `Painter`,
+  so vector icons and textures both work.
 - **Keyboard.** Ctrl+Tab and Ctrl+Shift+Tab open a switcher between documents and palettes;
   releasing Ctrl activates the selected one.
 - **Plain data.** The layout is a `Workspace<P, D>` value that you build in code and change
