@@ -6,6 +6,8 @@ All notable changes to this crate are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-02
+
 ### Added
 
 - Palette icons: `Behavior::has_icon` and `Behavior::paint_icon` paint an icon before the
