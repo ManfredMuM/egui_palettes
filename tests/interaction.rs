@@ -390,3 +390,76 @@ fn icons_are_painted_before_the_title() {
     assert_eq!(state.behavior.painted.len(), 1);
     assert!(state.behavior.painted[0].1.right() < rect.left() + 40.0);
 }
+
+/// Documents with a tab menu; what was picked from it.
+struct Menued {
+    picked: Vec<u32>,
+}
+
+impl Behavior<&'static str, u32> for Menued {
+    fn title(&mut self, palette: &&'static str) -> String {
+        palette.to_string()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, palette: &&'static str) {
+        ui.label(*palette);
+    }
+
+    fn document_title(&mut self, doc: &u32) -> String {
+        format!("doc {doc}")
+    }
+
+    fn has_document_menu(&mut self, _doc: &u32) -> bool {
+        true
+    }
+
+    fn document_menu(&mut self, ui: &mut egui::Ui, doc: &u32) {
+        if ui.button(format!("pick {doc}")).clicked() {
+            self.picked.push(*doc);
+            ui.close();
+        }
+    }
+}
+
+#[test]
+fn right_click_on_a_document_tab_opens_its_menu() {
+    struct MenuState {
+        workspace: Workspace<&'static str, u32>,
+        behavior: Menued,
+        rect: Rect,
+    }
+    let mut workspace = Workspace::new(Node::row(vec![(0.25, Node::tabs(vec!["left"])), (0.75, Node::Document)]));
+    workspace.open_document(1);
+    workspace.open_document(2);
+    let mut harness = Harness::builder().with_size(vec2(800.0, 600.0)).build_ui_state(
+        |ui, state: &mut MenuState| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                state.rect = ui.available_rect_before_wrap();
+                WorkspaceView::new(&mut state.workspace).show(ui, &mut state.behavior);
+            });
+        },
+        MenuState { workspace, behavior: Menued { picked: Vec::new() }, rect: Rect::NOTHING },
+    );
+    harness.run();
+    assert!(harness.query_by_label("pick 1").is_none());
+    let rect = harness.state().rect;
+    // The first document tab, right of the palette group.
+    let tab = pos2(rect.left() + 0.25 * (rect.width() - 4.0) + 24.0, rect.top() + 12.0);
+    harness.hover_at(tab);
+    harness.run();
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos: tab,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    harness.run();
+    harness.get_by_label("pick 1").click();
+    harness.run();
+    assert_eq!(harness.state().behavior.picked, vec![1]);
+    assert!(harness.query_by_label("pick 1").is_none());
+    // The right click did not activate the tab.
+    assert_eq!(harness.state().workspace.active_document, Some(2));
+}

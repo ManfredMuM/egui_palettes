@@ -6,6 +6,14 @@ All notable changes to this crate are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-02
+
+### Added
+
+- Tab menus: a right click on a tab opens a menu filled by `Behavior::document_menu`
+  (documents, shown when `Behavior::has_document_menu`) or `Behavior::menu` (palettes, with
+  `Behavior::has_menu`). Off by default, so existing implementations keep working.
+
 ## [0.2.1] - 2026-12-02
 
 ### Added

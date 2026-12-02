@@ -32,6 +32,8 @@ Visual Studio style tool windows ("palettes") and document tabs for
 - **Icons.** `Behavior::has_icon` and `Behavior::paint_icon` put an icon before a palette's
   title, in its tab, in the side bar and in the fly-out. You paint it with egui's `Painter`,
   so vector icons and textures both work.
+- **Tab menus.** A right click on a tab opens a menu you fill: `Behavior::document_menu`
+  for documents (close others, copy the path, …), `Behavior::menu` for palettes.
 - **Keyboard.** Ctrl+Tab and Ctrl+Shift+Tab open a switcher between documents and palettes;
   releasing Ctrl activates the selected one.
 - **Plain data.** The layout is a `Workspace<P, D>` value that you build in code and change

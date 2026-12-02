@@ -58,6 +58,15 @@ pub trait Behavior<P, D = ()> {
         true
     }
 
+    /// Whether a right click on the palette's tab opens a menu filled by [`Self::menu`].
+    fn has_menu(&mut self, _palette: &P) -> bool {
+        false
+    }
+
+    /// Contents of the palette's tab menu (right click); called every frame while it is
+    /// open. Close it with `ui.close()` after an action.
+    fn menu(&mut self, _ui: &mut Ui, _palette: &P) {}
+
     /// Title of the document's tab.
     fn document_title(&mut self, _document: &D) -> String {
         String::new()
@@ -82,6 +91,18 @@ pub trait Behavior<P, D = ()> {
     fn document_scroll(&mut self, _document: &D) -> bool {
         false
     }
+
+    /// Whether a right click on the document's tab opens a menu filled by
+    /// [`Self::document_menu`].
+    fn has_document_menu(&mut self, _document: &D) -> bool {
+        false
+    }
+
+    /// Contents of the document's tab menu (right click), e.g. close, copy its path; called
+    /// every frame while it is open. Close it with `ui.close()` after an action; to close
+    /// documents from it, remember what was picked and call [`Workspace::close_document`]
+    /// after [`WorkspaceView::show`].
+    fn document_menu(&mut self, _ui: &mut Ui, _document: &D) {}
 
     /// The document area while no document is open in it; for applications without documents
     /// the place for their main view.
@@ -211,6 +232,8 @@ trait Items<T> {
     fn closable(&mut self, item: &T) -> bool;
     fn on_close(&mut self, item: &T) -> bool;
     fn scroll(&mut self, item: &T) -> bool;
+    fn has_menu(&mut self, item: &T) -> bool;
+    fn menu(&mut self, ui: &mut Ui, item: &T);
     fn ui(&mut self, ui: &mut Ui, item: &T);
 }
 
@@ -241,6 +264,12 @@ impl<P, D, B: Behavior<P, D>> Items<P> for Palettes<'_, B, D> {
     fn scroll(&mut self, item: &P) -> bool {
         self.0.scroll(item)
     }
+    fn has_menu(&mut self, item: &P) -> bool {
+        self.0.has_menu(item)
+    }
+    fn menu(&mut self, ui: &mut Ui, item: &P) {
+        self.0.menu(ui, item);
+    }
     fn ui(&mut self, ui: &mut Ui, item: &P) {
         self.0.ui(ui, item);
     }
@@ -270,6 +299,12 @@ impl<P, D, B: Behavior<P, D>> Items<D> for Documents<'_, B, P> {
     }
     fn scroll(&mut self, item: &D) -> bool {
         self.0.document_scroll(item)
+    }
+    fn has_menu(&mut self, item: &D) -> bool {
+        self.0.has_document_menu(item)
+    }
+    fn menu(&mut self, ui: &mut Ui, item: &D) {
+        self.0.document_menu(ui, item);
     }
     fn ui(&mut self, ui: &mut Ui, item: &D) {
         self.0.document_ui(ui, item);
@@ -877,6 +912,9 @@ where
             }
             if resp.drag_started() {
                 out.drag_tab = Some((item.clone(), titles[i].clone()));
+            }
+            if items.has_menu(item) {
+                resp.context_menu(|ui| items.menu(ui, item));
             }
             let fill = if is_active {
                 if focused { s.accent } else { s.tab_active_fill }
