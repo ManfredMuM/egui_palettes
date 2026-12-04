@@ -22,7 +22,9 @@ Visual Studio style tool windows ("palettes") and document tabs for
   tab bar to move it, or drop it onto a compass to dock it again. Resize it at the corner.
   With `WorkspaceView::native_windows(true)` floating windows are windows of the operating
   system that can leave the application's window, e.g. for a second screen (needs an egui
-  backend with multiple viewports, such as eframe on the desktop).
+  backend with multiple viewports, such as eframe on the desktop). Floating documents are
+  then windows of their own, as in Visual Studio: in the task bar, with buttons to minimize,
+  maximize and close.
 - **Auto-hide.** The pin collapses a group into a side bar. Hovering a label opens the
   palette as a fly-out, and its pin docks the group back.
 - **Maximize.** Double-clicking a tab bar lets the group, or the document area, fill the

@@ -157,6 +157,12 @@ where
     /// screen. This needs an egui backend with multiple viewports (eframe on the desktop);
     /// elsewhere the windows stay inside the workspace as before.
     ///
+    /// Document windows behave as in Visual Studio: they show in the task bar and have
+    /// buttons to minimize, maximize and close at the end of their tab bar (double-clicking
+    /// the bar maximizes too). Palette windows are tool windows without them. egui cannot
+    /// give a viewport an owner window; an application that wants palettes to stay above its
+    /// main window can tell them apart on Windows by the missing `WS_MINIMIZEBOX` style.
+    ///
     /// The positions in [`crate::FloatingWindow`] stay relative to the workspace and may lie
     /// outside of it, so [`Workspace::keep_windows_visible`] is then not applied
     /// automatically; call it after loading a layout if needed.
@@ -202,6 +208,7 @@ where
             native,
             viewport: None,
             remote: Vec::new(),
+            caption: 0.0,
         };
         if self.keyboard {
             run.keyboard(&ctx);
@@ -490,7 +497,20 @@ struct Run<'a, P, D> {
     /// The pointer in each native window: position in workspace coordinates, primary button
     /// down.
     remote: Vec<(u64, Option<Pos2>, bool)>,
+    /// Width the next tab bar leaves free at its end for the caption buttons of its window.
+    caption: f32,
 }
+
+/// The buttons a native document window draws in place of the system's title bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Caption {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// Number of [`Caption`] buttons.
+const CAPTION_BUTTONS: usize = 3;
 
 impl<P, D> Run<'_, P, D>
 where
@@ -868,8 +888,10 @@ where
             tabs.push(TabLayout { closable, icon, color, galley, width });
         }
         let button = s.tab_height;
-        let pin_shown = pin && bar.width() > button;
-        let mut room = bar.width() - if pin_shown { button } else { 0.0 };
+        // room the window's caption buttons take at the end of the bar
+        let caption = std::mem::take(&mut self.caption).min(bar.width());
+        let pin_shown = pin && bar.width() - caption > button;
+        let mut room = bar.width() - caption - if pin_shown { button } else { 0.0 };
         let length = |tabs: &[TabLayout]| tabs.iter().map(|t| t.width + 1.0).sum::<f32>() - 1.0;
         let overflow = tabs.len() > 1 && length(&tabs) > room;
         if overflow {
@@ -972,7 +994,7 @@ where
 
         if pin_shown {
             let rect = Rect::from_center_size(
-                pos2(bar.right() - button / 2.0, bar.center().y),
+                pos2(bar.right() - caption - button / 2.0, bar.center().y),
                 Vec2::splat(s.button_size + 2.0),
             );
             let resp = ui.interact(rect, key.with("pin"), Sense::click()).on_hover_text("Auto hide");
@@ -1096,12 +1118,17 @@ where
             _ => false,
         };
         if let Some(origin) = self.native {
+            // Documents become windows of their own, as in Visual Studio: in the task bar,
+            // minimized and maximized by themselves. Palettes stay tool windows.
+            let document = matches!(win, Win::Documents(_));
             let builder = ViewportBuilder::default()
                 .with_title(title.unwrap_or_default())
                 .with_position(origin + pos.to_vec2())
                 .with_inner_size(size)
                 .with_decorations(false)
-                .with_taskbar(false);
+                .with_taskbar(document)
+                .with_minimize_button(document)
+                .with_maximize_button(document);
             let viewport = ViewportId::from_hash_of(self.id.with(("window", id)));
             ctx.show_viewport_immediate(viewport, builder, |ui, _| {
                 self.native_window(ui, win, id, pos, dragged, behavior);
@@ -1112,7 +1139,7 @@ where
             let rect = Rect::from_min_size(ui.max_rect().min, size);
             ui.allocate_rect(rect, Sense::hover());
             ui.painter().add(self.style.shadow.as_shape(rect, CornerRadius::same(3)));
-            let (zone, background, resize) = self.window_contents(ui, rect, win, id, behavior);
+            let (zone, background, resize) = self.window_contents(ui, rect, win, id, true, behavior);
             if background.dragged() {
                 self.actions.push(Action::MoveWindow(win, background.drag_delta()));
             }
@@ -1137,13 +1164,14 @@ where
         behavior: &mut impl Behavior<P, D>,
     ) {
         let ctx = ui.ctx().clone();
-        let (inner, close, pointer, down, press) = ctx.input(|i| {
+        let (inner, mut close, pointer, down, press, maximized) = ctx.input(|i| {
             (
                 i.viewport().inner_rect,
                 i.viewport().close_requested(),
                 i.pointer.latest_pos(),
                 i.pointer.primary_down(),
                 i.pointer.press_origin(),
+                i.viewport().maximized.unwrap_or(false),
             )
         });
         let origin = self.native.unwrap_or_default();
@@ -1152,12 +1180,35 @@ where
         self.viewport = Some((id, offset));
 
         let rect = ui.max_rect();
-        let (zone, background, resize) = self.window_contents(ui, rect, win, id, behavior);
+        let document = matches!(win, Win::Documents(_));
+        let buttons = if document { CAPTION_BUTTONS as f32 * self.style.tab_height } else { 0.0 };
+        self.caption = buttons;
+        let (zone, background, resize) = self.window_contents(ui, rect, win, id, !maximized, behavior);
+        self.caption = 0.0;
+        if document {
+            let toggle = background.double_clicked();
+            match self.caption_buttons(ui, rect, id, maximized) {
+                Some(Caption::Minimize) => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+                Some(Caption::Maximize) => ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized)),
+                Some(Caption::Close) => close = true,
+                None if toggle => ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized)),
+                None => {}
+            }
+        }
+        if maximized && background.drag_started() {
+            // Moving a maximized window restores it first, as the system's title bar does.
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        }
         if background.dragged()
+            && !maximized
             && let (Some(pointer), Some(press)) = (pointer, press)
         {
-            // The window follows the pointer; the point grabbed stays under it.
-            self.actions.push(Action::PlaceWindow(win, pointer + offset - (press - rect.min)));
+            // The window follows the pointer; the point grabbed stays under it. A grab beyond
+            // the window (made while it was maximized) moves to its end.
+            let width = self.window_size(win).x - buttons;
+            let grab = press - rect.min;
+            let grab = vec2(grab.x.min(width.max(0.0)), grab.y);
+            self.actions.push(Action::PlaceWindow(win, pointer + offset - grab));
         }
         if let Some(delta) = resize {
             self.actions.push(Action::ResizeWindow(win, delta));
@@ -1195,6 +1246,68 @@ where
         self.viewport = None;
     }
 
+    /// The size of a floating window as the workspace keeps it (not maximized).
+    fn window_size(&self, win: Win) -> Vec2 {
+        let size = match win {
+            Win::Palettes(i) => self.ws.floating.get(i).map(|w| w.size),
+            Win::Documents(i) => self.ws.floating_documents.get(i).map(|w| w.size),
+        };
+        size.map_or(Vec2::ZERO, |s| vec2(s[0], s[1]))
+    }
+
+    /// Minimize, maximize (or restore) and close at the right end of the tab bar of a native
+    /// document window, which has no title bar of the system. Returns the one clicked.
+    fn caption_buttons(&mut self, ui: &mut Ui, rect: Rect, id: u64, maximized: bool) -> Option<Caption> {
+        let s = self.style;
+        let size = vec2(s.tab_height, s.tab_height.min(rect.height()));
+        let mut clicked = None;
+        let buttons = [Caption::Minimize, Caption::Maximize, Caption::Close];
+        for (k, button) in buttons.into_iter().enumerate() {
+            let x = rect.right() - (CAPTION_BUTTONS - k) as f32 * size.x;
+            let r = Rect::from_min_size(pos2(x, rect.top()), size);
+            let tip = match button {
+                Caption::Minimize => "Minimize",
+                Caption::Maximize if maximized => "Restore",
+                Caption::Maximize => "Maximize",
+                Caption::Close => "Close",
+            };
+            let resp = ui.interact(r, self.id.with(("caption", id, k)), Sense::click()).on_hover_text(tip);
+            let painter = ui.painter();
+            let mut color = s.text;
+            if resp.hovered() {
+                if button == Caption::Close {
+                    // the red of the system's close button
+                    painter.rect_filled(r, 0, Color32::from_rgb(196, 43, 28));
+                    color = Color32::WHITE;
+                } else {
+                    painter.rect_filled(r, 0, s.tab_hover_fill);
+                }
+            }
+            let c = r.center();
+            let stroke = Stroke::new(1.0, color);
+            match button {
+                Caption::Minimize => {
+                    painter.hline(c.x - 5.0..=c.x + 5.0, c.y, stroke);
+                }
+                Caption::Maximize if maximized => {
+                    // two windows on top of each other
+                    let front = Rect::from_center_size(c + vec2(-1.0, 1.0), Vec2::splat(8.0));
+                    painter.rect_stroke(front, 0, stroke, StrokeKind::Middle);
+                    painter.hline(front.left() + 2.0..=front.right() + 2.0, front.top() - 2.0, stroke);
+                    painter.vline(front.right() + 2.0, front.top() - 2.0..=front.bottom() - 2.0, stroke);
+                }
+                Caption::Maximize => {
+                    painter.rect_stroke(Rect::from_center_size(c, Vec2::splat(10.0)), 0, stroke, StrokeKind::Middle);
+                }
+                Caption::Close => draw_x(painter, Rect::from_center_size(c, Vec2::splat(16.0)), color),
+            }
+            if resp.clicked() {
+                clicked = Some(button);
+            }
+        }
+        clicked
+    }
+
     /// The tab group, resize grip and border of a floating window. Returns the drop zone, the
     /// response of the tab bar background and how far the grip was dragged.
     fn window_contents(
@@ -1203,6 +1316,7 @@ where
         rect: Rect,
         win: Win,
         id: u64,
+        grip: bool,
         behavior: &mut impl Behavior<P, D>,
     ) -> (Zone, Response, Option<Vec2>) {
         let ws = self.ws;
@@ -1215,6 +1329,10 @@ where
                 self.document_group(ui, rect, GroupRef::Floating(i), &ws.floating_documents[i].group, behavior)
             }
         };
+        ui.painter().rect_stroke(rect, 0, Stroke::new(1.0, s.border), StrokeKind::Inside);
+        if !grip {
+            return (zone, background, None);
+        }
         let grip = Rect::from_min_max(rect.max - Vec2::splat(12.0), rect.max);
         let grip_resp = ui.interact(grip, self.id.with(("grip", id)), Sense::drag());
         if grip_resp.hovered() || grip_resp.dragged() {
@@ -1224,7 +1342,6 @@ where
             let d = k as f32 * 3.0;
             ui.painter().line_segment([rect.max - vec2(d, 1.5), rect.max - vec2(1.5, d)], Stroke::new(1.0, s.border));
         }
-        ui.painter().rect_stroke(rect, 0, Stroke::new(1.0, s.border), StrokeKind::Inside);
         (zone, background, grip_resp.dragged().then(|| grip_resp.drag_delta()))
     }
 

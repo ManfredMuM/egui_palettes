@@ -6,6 +6,14 @@ All notable changes to this crate are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Native document windows (`WorkspaceView::native_windows`) behave as in Visual Studio: they
+  show in the task bar and have buttons to minimize, maximize (or restore) and close at the end
+  of their tab bar; double-clicking the bar maximizes too. Moving a maximized window restores
+  it. Palette windows stay tool windows: not in the task bar, without these buttons and without
+  the `WS_MINIMIZEBOX` style on Windows, by which an application can give them an owner.
+
 ## [0.3.0] - 2026-12-04
 
 ### Added
