@@ -145,6 +145,10 @@ cargo test --test screenshot -- --ignored
 cargo test --release --test video -- --ignored
 ```
 
+Releasing: raise the version in `Cargo.toml`, date its section in `CHANGELOG.md`, commit and
+push a tag `vX.Y.Z`. The workflow `release.yml` then creates the GitHub release from that
+changelog section; `cargo publish` stays a manual step.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
