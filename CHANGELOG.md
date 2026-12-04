@@ -6,6 +6,8 @@ All notable changes to this crate are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-04
+
 ### Added
 
 - Native document windows (`WorkspaceView::native_windows`) behave as in Visual Studio: they
