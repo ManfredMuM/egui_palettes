@@ -854,7 +854,7 @@ where
         for (i, item) in group.tabs.iter().enumerate() {
             let title = items.title(item);
             let closable = items.closable(item);
-            let color = match (i == active, focused) {
+            let color = match (i == active, focused && !s.tab_outline) {
                 (true, true) => s.text_on_accent,
                 (true, false) => s.text_active,
                 _ => s.text,
@@ -884,6 +884,7 @@ where
 
         let mut x = bar.left();
         let mut cut = false;
+        let mut active_rect = None;
         for (i, (item, TabLayout { closable, icon, color, galley, width })) in group.tabs.iter().zip(tabs).enumerate() {
             // Tabs out of view get empty rectangles at the ends, so that drop positions count
             // them.
@@ -917,13 +918,13 @@ where
                 resp.context_menu(|ui| items.menu(ui, item));
             }
             let fill = if is_active {
-                if focused { s.accent } else { s.tab_active_fill }
+                if focused && !s.tab_outline { s.accent } else { s.tab_active_fill }
             } else if hovered {
                 s.tab_hover_fill
             } else {
                 Color32::TRANSPARENT
             };
-            tab_painter.rect_filled(tab, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill);
+            tab_painter.rect_filled(tab, top_corners(s), fill);
             let mut text_x = tab.left() + s.tab_padding;
             if icon {
                 let r = Rect::from_min_size(pos2(text_x, tab.center().y - s.font.size / 2.0), Vec2::splat(s.font.size));
@@ -947,14 +948,19 @@ where
                     out.close = Some(item.clone());
                 }
             }
+            if is_active {
+                active_rect = Some(tab.intersect(bar.with_max_x(end)));
+            }
             out.tabs.push(tab);
             x += width + 1.0;
         }
-        painter.hline(
-            bar.x_range(),
-            bar.bottom() - 1.0,
-            Stroke::new(2.0, if focused { s.accent } else { s.tab_active_fill }),
-        );
+        let line = Stroke::new(2.0, if focused { s.accent } else { s.tab_active_fill });
+        painter.hline(bar.x_range(), bar.bottom() - 1.0, line);
+        if let Some(t) = active_rect.filter(|_| s.tab_outline) {
+            // the line runs up around the visible tab; it stays closed below, as the contents
+            // need not match the tab (a 3D view)
+            painter.rect_stroke(t.with_max_y(bar.bottom()), top_corners(s), line, StrokeKind::Inside);
+        }
 
         if overflow {
             let rect =
@@ -1772,4 +1778,10 @@ fn draw_compass_button(painter: &Painter, s: &Style, rect: Rect, side: Option<Si
         Some(side) => geometry::side_part(inner, side, if edge { 0.3 } else { 0.5 }),
     };
     painter.rect_filled(part, 1, if hovered { s.accent } else { s.accent.gamma_multiply(0.55) });
+}
+
+/// Rounded top corners of a tab.
+fn top_corners(s: &Style) -> CornerRadius {
+    let r = s.tab_corner_radius;
+    CornerRadius { nw: r, ne: r, sw: 0, se: 0 }
 }

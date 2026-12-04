@@ -22,6 +22,8 @@ pub struct Style {
     pub min_size: f32,
     /// Margin around palette contents.
     pub body_margin: f32,
+    /// Radius of the top corners of tabs.
+    pub tab_corner_radius: u8,
     /// Font of tab titles.
     pub font: FontId,
 
@@ -51,6 +53,8 @@ pub struct Style {
     pub preview_fill: Color32,
     /// Shadow of floating windows and fly-outs.
     pub shadow: Shadow,
+    /// The line under the tab bar runs around the visible tab instead of filling it.
+    pub tab_outline: bool,
 }
 
 impl Style {
@@ -67,6 +71,7 @@ impl Style {
             compass_button: 30.0,
             min_size: 40.0,
             body_margin: 4.0,
+            tab_corner_radius: 3,
             font: egui::TextStyle::Body.resolve(style),
             separator_fill: v.widgets.noninteractive.bg_stroke.color,
             bar_fill: v.extreme_bg_color,
@@ -81,6 +86,7 @@ impl Style {
             compass_fill: v.window_fill,
             preview_fill: accent.gamma_multiply(0.25),
             shadow: v.window_shadow,
+            tab_outline: false,
         }
     }
 }
