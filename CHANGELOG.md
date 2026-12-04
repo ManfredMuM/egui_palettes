@@ -6,12 +6,19 @@ All notable changes to this crate are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-04
+
 ### Added
 
 - `Style::tab_outline`: the line under the tab bar runs around the visible tab of the focused
   group instead of filling it with `accent`. Quieter in dark themes, whose accent is often light.
   Off by default.
 - `Style::tab_corner_radius`: radius of the top corners of tabs (3 as before).
+
+### Changed
+
+- `Style` has two new public fields: code that builds a `Style` literal without
+  `..Style::from_egui(..)` has to add them.
 
 ## [0.2.2] - 2026-12-02
 
